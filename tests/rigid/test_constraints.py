@@ -2,10 +2,13 @@ import numpy as np
 import pytest
 import torch
 
+import quadrants as qd
+
 import genesis as gs
 import genesis.utils.geom as gu
 from genesis.engine.render_context import Lines
-from genesis.utils.misc import tensor_to_array
+from genesis.engine.solvers.rigid.data import RigidConfig
+from genesis.utils.misc import qd_to_numpy, tensor_to_array
 
 from ..utils.assertions import assert_allclose, assert_equal
 
@@ -639,3 +642,259 @@ def test_set_sol_params(n_envs, batched, tol):
     equality_b.set_sol_params([0.04, 0.7, 0.0, 0.0, 0.0, 0.0, 0.0])
     assert_allclose(equality_a.get_sol_params(), [0.03, 0.6, 1e-4, 1e-4, 0.0, 1e-4, 1.0], tol=tol)
     assert_allclose(equality_b.get_sol_params(), [0.04, 0.7, 1e-4, 1e-4, 0.0, 1e-4, 1.0], tol=tol)
+
+
+def _amdgpu_rigid_config(**overrides):
+    """A static rigid config on AMDGPU in performance mode above the cooperative bound, with the given overrides."""
+    return RigidConfig(
+        **{
+            **dict(
+                backend=gs.amdgpu,
+                para_level=gs.PARA_LEVEL.ALL,
+                enable_collision=True,
+                use_hibernation=False,
+                batch_links_info=False,
+                batch_dofs_info=False,
+                batch_joints_info=False,
+                enable_mujoco_compatibility=False,
+                enable_elliptic_friction=False,
+                enable_signorini_contact=False,
+                enable_multi_contact=True,
+                enable_joint_limit=True,
+                box_box_detection=False,
+                sparse_solve=False,
+                integrator=gs.integrator.approximate_implicitfast,
+                solver_type=gs.constraint_solver.Newton,
+                requires_grad=False,
+            ),
+            **overrides,
+        }
+    )
+
+
+@pytest.mark.required
+# The AMDGPU paths are compiled in performance mode only, above the cooperative bound, which a core count of 1 brings
+# down to a few envs as in test_monolith_seed_oversaturated.
+@pytest.mark.performance_mode(True)
+@pytest.mark.parametrize(
+    "use_hibernation, friction_cone",
+    [(False, gs.friction_cone.pyramidal), (True, gs.friction_cone.pyramidal), (False, gs.friction_cone.elliptic)],
+)
+@pytest.mark.parametrize("backend", [gs.gpu])
+def test_amdgpu_env_minor_island_seed(use_hibernation, friction_cone, monkeypatch, show_viewer):
+    """The env-minor Hessian assembly and the shared-memory seed factor of a single-island scene on AMDGPU.
+
+    100 envs span a full block of 64 envs and a partial one. The envs start from distinct joint positions, then from the
+    same ones permuted across the batch: the result of an env must not depend on its slot. With hibernation, envs whose
+    robot came to rest skip their seed (no awake dofs). The elliptic cone keeps the generic assembly and the per-env
+    seed, in 64-thread blocks.
+    """
+    import genesis.engine.solvers.rigid.rigid_solver as rigid_solver
+    from genesis.engine.solvers.rigid.constraint import seed_amdgpu
+
+    if gs.backend != gs.amdgpu:
+        pytest.skip("AMDGPU-only path.")
+    monkeypatch.setattr(rigid_solver, "get_gpu_core_count", lambda: 1)
+    # Pin the monolith arm, which the performance dispatch could otherwise switch between the two rollouts
+    _orig_config_init = RigidConfig.__init__
+
+    def _force_monolith(self, *args, **kwargs):
+        kwargs["prefer_decomposed_solver"] = 0
+        _orig_config_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(RigidConfig, "__init__", _force_monolith)
+
+    scene = gs.Scene(
+        rigid_options=gs.options.RigidOptions(
+            friction_cone=friction_cone,
+            use_hibernation=use_hibernation,
+            hibernation_thresh_vel=0.3 if use_hibernation else None,
+        ),
+        show_viewer=show_viewer,
+    )
+    scene.add_entity(gs.morphs.Plane())
+    robot = scene.add_entity(
+        gs.morphs.URDF(
+            file="urdf/go2/urdf/go2.urdf",
+            pos=(0.0, 0.0, 0.5),
+        ),
+    )
+    n_envs = 100
+    scene.build(n_envs=n_envs)
+    solver = scene.rigid_solver
+    # Guard against the test silently ceasing to exercise the AMDGPU path
+    seed_cap = seed_amdgpu.seed_fused_cap(solver.rigid_config, solver.constraint_solver.constraint_state.nt_H)
+    assert (seed_cap > 0) == (friction_cone == gs.friction_cone.pyramidal)
+    assert solver.rigid_config.has_per_env_solve_seed
+    rng = np.random.default_rng(0)
+    dofs_idx = np.arange(6, robot.n_dofs)
+    init_pos = tensor_to_array(robot.get_dofs_position(dofs_idx_local=dofs_idx))
+    init_pos = init_pos + rng.uniform(-0.1, 0.1, size=init_pos.shape)
+    perm = rng.permutation(n_envs)
+    results = []
+    for order in (np.arange(n_envs), perm):
+        scene.reset()
+        robot.set_dofs_position(init_pos[order], dofs_idx_local=dofs_idx)
+        for _ in range(60):
+            scene.step()
+        results.append((tensor_to_array(robot.get_qpos()), tensor_to_array(robot.get_dofs_velocity())))
+    (qpos, vel), (qpos_perm, vel_perm) = results
+    assert np.isfinite(qpos).all() and np.isfinite(vel).all()
+    # The robot fell onto the plane and stands on it
+    assert ((qpos[:, 2] > 0.05) & (qpos[:, 2] < 0.5)).all()
+    assert_equal(qpos_perm, qpos[perm])
+    assert_equal(vel_perm, vel[perm])
+    if use_hibernation:
+        # Some envs are asleep, so their seed was skipped
+        assert (qd_to_numpy(solver.rigid_info.n_awake_dofs) < robot.n_dofs).any()
+
+
+@pytest.mark.required
+@pytest.mark.performance_mode(True)
+@pytest.mark.parametrize("robot_kind", ["go2", "franka"])
+@pytest.mark.parametrize("backend", [gs.gpu])
+def test_amdgpu_env_minor_island_seed_matches_generic(robot_kind, monkeypatch):
+    """One Newton iteration from the same state gives the same Hessian factor, gradient solve, constraint forces, cost
+    and acceleration whether the solve init runs the env-minor assembly and shared-memory seed or the generic assembly
+    and per-env seed, to float32 rounding.
+
+    The go2 (18 dofs) has an odd packed-triangle stride. The fixed Franka arm (9 dofs, held by its joint limits) has an
+    even one, padded: its config is forced onto the scalar-seed regime the path serves, which 9 dofs alone stay below.
+    No static config field turns the AMDGPU seed off alone (each field it reads also changes the generic arithmetic), so
+    the generic run turns its gate off and changes a field unused by these scenes (the hibernation step count), which
+    keys a fresh compilation of the kernels.
+    """
+    import genesis.engine.solvers.rigid.rigid_solver as rigid_solver
+    from genesis.engine.solvers.rigid.constraint import seed_amdgpu
+
+    if gs.backend != gs.amdgpu:
+        pytest.skip("AMDGPU-only path.")
+    monkeypatch.setattr(rigid_solver, "get_gpu_core_count", lambda: 1)
+    rigid_config_init_orig = RigidConfig.__init__
+    n_envs = 100
+    rng = np.random.default_rng(0)
+    values = []
+    for is_amdgpu_seed in (True, False):
+
+        def rigid_config_init(self, **kwargs):
+            kwargs["prefer_decomposed_solver"] = 0
+            if robot_kind == "franka":
+                kwargs["enable_tiled_island_seed"] = True
+                kwargs["has_scalar_seed_factor"] = True
+            if not is_amdgpu_seed:
+                kwargs["hibernation_min_steps"] = 11
+            rigid_config_init_orig(self, **kwargs)
+
+        monkeypatch.setattr(RigidConfig, "__init__", rigid_config_init)
+        if not is_amdgpu_seed:
+            monkeypatch.setattr(seed_amdgpu, "seed_fused_cap", lambda rigid_config, nt_H: 0)
+        scene = gs.Scene(
+            rigid_options=gs.options.RigidOptions(
+                constraint_solver=gs.constraint_solver.Newton,
+                iterations=1,
+            ),
+            show_viewer=False,
+        )
+        scene.add_entity(gs.morphs.Plane())
+        if robot_kind == "go2":
+            robot = scene.add_entity(
+                gs.morphs.URDF(
+                    file="urdf/go2/urdf/go2.urdf",
+                    pos=(0.0, 0.0, 0.3),
+                ),
+            )
+            dofs_idx = np.arange(6, robot.n_dofs)
+        else:
+            robot = scene.add_entity(
+                gs.morphs.MJCF(
+                    file="xml/franka_emika_panda/panda.xml",
+                ),
+            )
+            dofs_idx = np.arange(robot.n_dofs)
+        scene.build(n_envs=n_envs)
+        solver = scene.rigid_solver
+        constraint_state = solver.constraint_solver.constraint_state
+        assert (seed_amdgpu.seed_fused_cap(solver.rigid_config, constraint_state.nt_H) > 0) == is_amdgpu_seed
+        if is_amdgpu_seed:
+            init_pos = tensor_to_array(robot.get_dofs_position(dofs_idx_local=dofs_idx))
+            init_pos = init_pos + rng.uniform(-0.2, 0.2, size=init_pos.shape)
+        robot.set_dofs_position(init_pos, dofs_idx_local=dofs_idx)
+        scene.step()
+        assert (qd_to_numpy(constraint_state.n_constraints) > 0).all()
+        values.append(
+            [
+                np.tril(qd_to_numpy(constraint_state.nt_H)),
+                qd_to_numpy(constraint_state.Mgrad),
+                qd_to_numpy(constraint_state.qfrc_constraint),
+                qd_to_numpy(constraint_state.cost),
+                qd_to_numpy(constraint_state.qacc),
+            ]
+        )
+    # The env-minor assembly sums each Hessian entry per tile of rows like the generic path, but in its own register
+    # order, so the two paths agree to float32 rounding relative to the magnitude of each quantity (measured worst
+    # 1.2e-5, on the go2 gradient solve)
+    for value_amdgpu, value_generic in zip(*values):
+        assert_allclose(value_amdgpu, value_generic, atol=5e-5 * np.abs(value_generic).max())
+
+
+@pytest.mark.required
+def test_amdgpu_env_minor_island_seed_dispatch():
+    from genesis.engine.solvers.rigid.constraint import seed_amdgpu
+
+    # The static configuration taking the env-minor assembly and the shared-memory seed, then each option or Hessian
+    # shape (envs, dofs, dofs) that keeps the generic assembly and seed
+    seed_kwargs = dict(enable_tiled_island_seed=True, has_scalar_seed_factor=True, is_single_island=True)
+    nt_H = torch.zeros((4, 18, 18))
+    assert seed_amdgpu.seed_fused_cap(_amdgpu_rigid_config(**seed_kwargs), nt_H) == 18
+    for key, value in (
+        ("backend", gs.cpu),
+        ("requires_grad", True),
+        ("solver_type", gs.constraint_solver.CG),
+        ("enable_tiled_island_seed", False),
+        ("has_scalar_seed_factor", False),
+        ("is_single_island", False),
+        ("sparse_solve", True),
+        ("enable_cooperative_constraint_kernels", True),
+        ("constraint_layout_batch_first", True),
+        ("para_level", gs.PARA_LEVEL.PARTIAL),
+        ("enable_mujoco_compatibility", True),
+        ("enable_elliptic_friction", True),
+        ("enable_signorini_contact", True),
+        ("enable_jacobi_equilibration", True),
+        ("enable_cone_free_hessian_reuse", True),
+        ("has_island_above_tile_cap", True),
+    ):
+        assert seed_amdgpu.seed_fused_cap(_amdgpu_rigid_config(**{**seed_kwargs, key: value}), nt_H) == 0
+    # Below the 4 shares of the assembly, beyond the shared-memory tile, not square, no static dof count
+    rigid_config = _amdgpu_rigid_config(**seed_kwargs)
+    for nt_H in (
+        torch.zeros((4, 6, 6)),
+        torch.zeros((4, 30, 30)),
+        torch.zeros((4, 18, 17)),
+        torch.zeros((4, 18)),
+        None,
+    ):
+        assert seed_amdgpu.seed_fused_cap(rigid_config, nt_H) == 0
+    # Shared-memory words per env: the packed strictly lower triangle, padded to an odd count
+    assert seed_amdgpu.tri_stride(18) == 153
+    assert seed_amdgpu.tri_stride(9) == 37
+
+
+@pytest.mark.required
+def test_amdgpu_seed_packed_triangle_row():
+    from genesis.engine.solvers.rigid.constraint import seed_amdgpu
+
+    # Every entry of the packed strictly lower triangles the seed stages, then entries far enough out that the single
+    # precision square root of their index rounds across a row boundary
+    rows = np.concatenate([np.repeat(np.arange(23), np.arange(1, 24)), np.arange(4608, 4612)])
+    entries = np.concatenate([np.arange(276), rows[-4:] * (rows[-4:] + 1) // 2 - 1])
+    entries_rows = np.concatenate([rows[:-4], rows[-4:] - 1])
+
+    @qd.kernel
+    def kernel_tri_row(entries: qd.types.ndarray(), out: qd.types.ndarray()):
+        for i in range(entries.shape[0]):
+            out[i] = seed_amdgpu.func_tri_row(entries[i])
+
+    out = np.empty_like(entries)
+    kernel_tri_row(entries, out)
+    assert_equal(out, entries_rows)
