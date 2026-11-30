@@ -2,10 +2,13 @@ import numpy as np
 import pytest
 import torch
 
+import quadrants as qd
+
 import genesis as gs
 import genesis.utils.geom as gu
 from genesis.engine.render_context import Lines
-from genesis.utils.misc import tensor_to_array
+from genesis.engine.solvers.rigid.data import RigidConfig
+from genesis.utils.misc import qd_to_numpy, tensor_to_array
 
 from ..utils.assertions import assert_allclose, assert_equal
 
@@ -639,3 +642,275 @@ def test_set_sol_params(n_envs, batched, tol):
     equality_b.set_sol_params([0.04, 0.7, 0.0, 0.0, 0.0, 0.0, 0.0])
     assert_allclose(equality_a.get_sol_params(), [0.03, 0.6, 1e-4, 1e-4, 0.0, 1e-4, 1.0], tol=tol)
     assert_allclose(equality_b.get_sol_params(), [0.04, 0.7, 1e-4, 1e-4, 0.0, 1e-4, 1.0], tol=tol)
+
+
+def _amdgpu_rigid_config(**overrides):
+    """A static rigid config on AMDGPU in performance mode above the cooperative bound, with the given overrides."""
+    return RigidConfig(
+        **{
+            **dict(
+                backend=gs.amdgpu,
+                para_level=gs.PARA_LEVEL.ALL,
+                enable_collision=True,
+                use_hibernation=False,
+                batch_links_info=False,
+                batch_dofs_info=False,
+                batch_joints_info=False,
+                enable_mujoco_compatibility=False,
+                enable_elliptic_friction=False,
+                enable_signorini_contact=False,
+                enable_multi_contact=True,
+                enable_joint_limit=True,
+                box_box_detection=False,
+                sparse_solve=False,
+                integrator=gs.integrator.approximate_implicitfast,
+                solver_type=gs.constraint_solver.Newton,
+                requires_grad=False,
+            ),
+            **overrides,
+        }
+    )
+
+
+@pytest.mark.required
+# The AMDGPU paths are compiled in performance mode only, above the cooperative bound, which a core count of 1 brings
+# down to a few envs as in test_monolith_seed_oversaturated.
+@pytest.mark.performance_mode(True)
+@pytest.mark.parametrize("robot_kind", ["go2", "box", "franka"])
+@pytest.mark.parametrize("backend", [gs.gpu])
+def test_amdgpu_monolith_register_solve(robot_kind, monkeypatch, show_viewer):
+    """The register-resident dense solves of the monolith Newton iteration on AMDGPU.
+
+    100 envs span a full block of 64 envs and a partial one. The envs start from distinct states, then from the same
+    ones permuted across the batch: the result of an env must not depend on its slot. The go2 (18 dofs) takes the
+    register gradient solve and rank-1 updates, with the paired forward-substitution rows from 15 entries on. The fixed
+    Franka arm (9 dofs, one mass block, held by its joint limits) also takes the register M @ search / J @ search of the
+    line search. The inertia spread of a 1 cm box (6 dofs) turns on the Jacobi equilibration of the Newton system, and
+    its free joint splits its mass blocks, which keeps the generic M @ search.
+    """
+    import genesis.engine.solvers.rigid.rigid_solver as rigid_solver
+    from genesis.engine.solvers.rigid.constraint import monolith_amdgpu
+
+    if gs.backend != gs.amdgpu:
+        pytest.skip("AMDGPU-only path.")
+    monkeypatch.setattr(rigid_solver, "get_gpu_core_count", lambda: 1)
+    # Pin the monolith arm, which the performance dispatch could otherwise switch between the two rollouts
+    _orig_config_init = RigidConfig.__init__
+
+    def _force_monolith(self, *args, **kwargs):
+        kwargs["prefer_decomposed_solver"] = 0
+        _orig_config_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(RigidConfig, "__init__", _force_monolith)
+
+    scene = gs.Scene(
+        show_viewer=show_viewer,
+    )
+    scene.add_entity(gs.morphs.Plane())
+    if robot_kind == "go2":
+        robot = scene.add_entity(
+            gs.morphs.URDF(
+                file="urdf/go2/urdf/go2.urdf",
+                pos=(0.0, 0.0, 0.5),
+            ),
+        )
+    elif robot_kind == "box":
+        robot = scene.add_entity(
+            gs.morphs.Box(
+                size=(0.01, 0.01, 0.01),
+                pos=(0.0, 0.0, 0.05),
+            ),
+        )
+    else:
+        robot = scene.add_entity(
+            gs.morphs.MJCF(
+                file="xml/franka_emika_panda/panda.xml",
+            ),
+        )
+    n_envs = 100
+    scene.build(n_envs=n_envs)
+    solver = scene.rigid_solver
+    nt_H = solver.constraint_solver.constraint_state.nt_H
+    # Guard against the test silently ceasing to exercise the AMDGPU path
+    assert monolith_amdgpu.mono_solve_cap(solver.rigid_config, nt_H) > 0
+    assert monolith_amdgpu.mono_rank1_cap(solver.rigid_config, nt_H) > 0
+    assert (monolith_amdgpu.mono_mv_cap(solver.rigid_config, nt_H) > 0) == (robot_kind != "go2")
+    assert solver.rigid_config.enable_jacobi_equilibration == (robot_kind == "box")
+    rng = np.random.default_rng(0)
+    if robot_kind == "go2":
+        dofs_idx = np.arange(6, robot.n_dofs)
+    else:
+        dofs_idx = np.arange(robot.n_dofs)
+    init_pos = tensor_to_array(robot.get_dofs_position(dofs_idx_local=dofs_idx))
+    init_pos = init_pos + rng.uniform(-0.1, 0.1, size=init_pos.shape)
+    if robot_kind == "box":
+        # Distinct heights above the plane, tilts and offsets
+        init_pos[:, 2] = rng.uniform(0.01, 0.05, size=n_envs)
+    perm = rng.permutation(n_envs)
+    results = []
+    for order in (np.arange(n_envs), perm):
+        scene.reset()
+        robot.set_dofs_position(init_pos[order], dofs_idx_local=dofs_idx)
+        for _ in range(60):
+            scene.step()
+        results.append((tensor_to_array(robot.get_qpos()), tensor_to_array(robot.get_dofs_velocity())))
+    (qpos, vel), (qpos_perm, vel_perm) = results
+    assert np.isfinite(qpos).all() and np.isfinite(vel).all()
+    # The robot fell onto the plane and stands on it, the box resting on it, the arm held within its joint limits
+    if robot_kind == "go2":
+        assert ((qpos[:, 2] > 0.05) & (qpos[:, 2] < 0.5)).all()
+    elif robot_kind == "box":
+        assert ((qpos[:, 2] > 0.0) & (qpos[:, 2] < 0.01)).all()
+    else:
+        lower, upper = map(tensor_to_array, robot.get_dofs_limit())
+        assert ((qpos > lower - 0.05) & (qpos < upper + 0.05)).all()
+    assert_equal(qpos_perm, qpos[perm])
+    assert_equal(vel_perm, vel[perm])
+
+
+@pytest.mark.required
+@pytest.mark.performance_mode(True)
+@pytest.mark.parametrize("robot_kind", ["go2", "box", "franka"])
+@pytest.mark.parametrize("backend", [gs.gpu])
+def test_amdgpu_monolith_register_solve_matches_generic(robot_kind, monkeypatch):
+    """One Newton iteration from the same state gives the same factor, constraint forces and acceleration (bitwise), and
+    the same gradient solve and cost (to float32 rounding), whether the monolith runs its register-resident solves or the
+    generic ones.
+
+    No static config field turns the register solves off alone (each field they read also changes the generic
+    arithmetic), so the generic run turns their gates off and changes a field unused by these scenes (the hibernation
+    step count), which keys a fresh compilation of the kernels.
+    """
+    import genesis.engine.solvers.rigid.rigid_solver as rigid_solver
+    from genesis.engine.solvers.rigid.constraint import monolith_amdgpu
+
+    if gs.backend != gs.amdgpu:
+        pytest.skip("AMDGPU-only path.")
+    monkeypatch.setattr(rigid_solver, "get_gpu_core_count", lambda: 1)
+    rigid_config_init_orig = RigidConfig.__init__
+    n_envs = 100
+    rng = np.random.default_rng(0)
+    values = []
+    for is_register_solve in (True, False):
+
+        def rigid_config_init(self, **kwargs):
+            kwargs["prefer_decomposed_solver"] = 0
+            if not is_register_solve:
+                kwargs["hibernation_min_steps"] = 11
+            rigid_config_init_orig(self, **kwargs)
+
+        monkeypatch.setattr(RigidConfig, "__init__", rigid_config_init)
+        if not is_register_solve:
+            for gate in ("mono_solve_cap", "mono_rank1_cap", "mono_mv_cap"):
+                monkeypatch.setattr(monolith_amdgpu, gate, lambda rigid_config, nt_H: 0)
+            monkeypatch.setattr(monolith_amdgpu, "iter_rebase", lambda rigid_config: False)
+        scene = gs.Scene(
+            rigid_options=gs.options.RigidOptions(
+                constraint_solver=gs.constraint_solver.Newton,
+                iterations=1,
+            ),
+            show_viewer=False,
+        )
+        scene.add_entity(gs.morphs.Plane())
+        if robot_kind == "go2":
+            robot = scene.add_entity(
+                gs.morphs.URDF(
+                    file="urdf/go2/urdf/go2.urdf",
+                    pos=(0.0, 0.0, 0.3),
+                ),
+            )
+            dofs_idx = np.arange(6, robot.n_dofs)
+        elif robot_kind == "box":
+            robot = scene.add_entity(
+                gs.morphs.Box(
+                    size=(0.01, 0.01, 0.01),
+                    pos=(0.0, 0.0, 0.0045),
+                ),
+            )
+            dofs_idx = np.arange(3, robot.n_dofs)
+        else:
+            robot = scene.add_entity(
+                gs.morphs.MJCF(
+                    file="xml/franka_emika_panda/panda.xml",
+                ),
+            )
+            dofs_idx = np.arange(robot.n_dofs)
+        scene.build(n_envs=n_envs)
+        solver = scene.rigid_solver
+        constraint_state = solver.constraint_solver.constraint_state
+        assert (monolith_amdgpu.mono_solve_cap(solver.rigid_config, constraint_state.nt_H) > 0) == is_register_solve
+        if is_register_solve:
+            init_pos = tensor_to_array(robot.get_dofs_position(dofs_idx_local=dofs_idx))
+            init_pos = init_pos + rng.uniform(-0.2, 0.2, size=init_pos.shape)
+        robot.set_dofs_position(init_pos, dofs_idx_local=dofs_idx)
+        scene.step()
+        assert (qd_to_numpy(constraint_state.n_constraints) > 0).all()
+        values.append(
+            [
+                np.tril(qd_to_numpy(constraint_state.nt_H)),
+                qd_to_numpy(constraint_state.Mgrad),
+                qd_to_numpy(constraint_state.qfrc_constraint),
+                qd_to_numpy(constraint_state.cost),
+                qd_to_numpy(constraint_state.qacc),
+            ]
+        )
+    nt_H, Mgrad, qfrc_constraint, cost, qacc = zip(*values)
+    # The factor, the constraint forces and the acceleration are bitwise equal. The last gradient solve and the cost of
+    # the line search agree to float32 rounding relative to their magnitude (measured worst 2.5e-7, on the go2 cost)
+    for value_register, value_generic in (nt_H, qfrc_constraint, qacc):
+        assert_equal(value_register, value_generic)
+    for value_register, value_generic in (Mgrad, cost):
+        assert_allclose(value_register, value_generic, atol=1e-6 * np.abs(value_generic).max())
+
+
+@pytest.mark.required
+def test_amdgpu_monolith_register_solve_dispatch(monkeypatch):
+    from genesis.engine.solvers.rigid.constraint import monolith_amdgpu
+
+    # The static configuration taking the register solves (single precision), then each option or Hessian shape
+    # (envs, dofs, dofs) that keeps the generic ones
+    monkeypatch.setattr(gs, "qd_float", qd.f32)
+    rigid_config = _amdgpu_rigid_config(is_single_island=True)
+    nt_H = torch.zeros((4, 12, 12))
+    assert monolith_amdgpu.mono_solve_cap(rigid_config, nt_H) == 12
+    assert monolith_amdgpu.mono_rank1_cap(rigid_config, nt_H) == 12
+    assert monolith_amdgpu.mono_update_cap(rigid_config, nt_H) == 12
+    assert monolith_amdgpu.mono_mv_cap(rigid_config, nt_H) == 12
+    assert monolith_amdgpu.iter_rebase(rigid_config)
+    # The M @ search of the line search stays generic above the scalar loop of the generic path
+    assert monolith_amdgpu.mono_update_cap(rigid_config, torch.zeros((4, 18, 18))) == 18
+    assert monolith_amdgpu.mono_mv_cap(rigid_config, torch.zeros((4, 18, 18))) == 0
+    for key, value in (
+        ("backend", gs.cpu),
+        ("requires_grad", True),
+        ("solver_type", gs.constraint_solver.CG),
+        ("is_single_island", False),
+        ("sparse_solve", True),
+        ("enable_signorini_contact", True),
+    ):
+        rigid_config = _amdgpu_rigid_config(**{"is_single_island": True, key: value})
+        assert monolith_amdgpu.mono_solve_cap(rigid_config, nt_H) == 0
+        assert monolith_amdgpu.mono_rank1_cap(rigid_config, nt_H) == 0
+        assert monolith_amdgpu.mono_mv_cap(rigid_config, nt_H) == 0
+    assert not monolith_amdgpu.iter_rebase(_amdgpu_rigid_config(is_single_island=True, backend=gs.cpu))
+    assert not monolith_amdgpu.iter_rebase(_amdgpu_rigid_config(is_single_island=True, requires_grad=True))
+    # The elliptic cone refactors instead of updating, and searches through the generic path
+    rigid_config = _amdgpu_rigid_config(is_single_island=True, enable_elliptic_friction=True)
+    assert monolith_amdgpu.mono_solve_cap(rigid_config, nt_H) == 12
+    assert monolith_amdgpu.mono_rank1_cap(rigid_config, nt_H) == 0
+    assert monolith_amdgpu.mono_update_cap(rigid_config, nt_H) == 0
+    for key in ("constraint_layout_batch_first", "enable_cooperative_constraint_kernels"):
+        assert monolith_amdgpu.mono_update_cap(_amdgpu_rigid_config(**{"is_single_island": True, key: True}), nt_H) == 0
+    # Beyond the register budget, not square, no static dof count
+    rigid_config = _amdgpu_rigid_config(is_single_island=True)
+    for nt_H in (
+        torch.zeros((4, 30, 30)),
+        torch.zeros((4, 12, 11)),
+        torch.zeros((4, 0, 0)),
+        torch.zeros((4, 12)),
+        None,
+    ):
+        assert monolith_amdgpu.mono_solve_cap(rigid_config, nt_H) == 0
+    # Double precision keeps the generic solves
+    monkeypatch.setattr(gs, "qd_float", qd.f64)
+    assert monolith_amdgpu.mono_solve_cap(rigid_config, torch.zeros((4, 12, 12))) == 0
