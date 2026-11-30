@@ -1289,3 +1289,252 @@ def test_cholesky_tiling_large_shared_memory(show_viewer):
 
     scene.step()
     assert not scene.get_error_envs_mask().any()
+
+
+def _amdgpu_rigid_config(**overrides):
+    """A static rigid config on AMDGPU in performance mode above the cooperative bound, with the given overrides."""
+    return RigidConfig(
+        **{
+            **dict(
+                backend=gs.amdgpu,
+                para_level=gs.PARA_LEVEL.ALL,
+                enable_collision=True,
+                use_hibernation=False,
+                batch_links_info=False,
+                batch_dofs_info=False,
+                batch_joints_info=False,
+                enable_mujoco_compatibility=False,
+                enable_elliptic_friction=False,
+                enable_signorini_contact=False,
+                enable_multi_contact=True,
+                enable_joint_limit=True,
+                box_box_detection=False,
+                sparse_solve=False,
+                integrator=gs.integrator.approximate_implicitfast,
+                solver_type=gs.constraint_solver.Newton,
+                requires_grad=False,
+            ),
+            **overrides,
+        }
+    )
+
+
+@pytest.mark.required
+# The AMDGPU paths are compiled in performance mode only, above the cooperative bound, which a core count of 1 brings
+# down to a few envs as in test_monolith_seed_oversaturated.
+@pytest.mark.performance_mode(True)
+@pytest.mark.parametrize("has_box, use_hibernation", [(False, False), (True, False), (True, True)])
+@pytest.mark.parametrize("backend", [gs.gpu])
+def test_amdgpu_register_mass_factor(has_box, use_hibernation, monkeypatch, show_viewer):
+    """The register-resident mass factor fused with the smooth acceleration solve on AMDGPU.
+
+    100 envs span a full block of 64 envs and a partial one. The envs start from distinct joint positions, then from the
+    same ones permuted across the batch: the result of an env must not depend on its slot. A free box adds a mass block
+    smaller than the register tile (padded with the identity). Hibernation keeps the separate smooth solve, so the
+    register factor then runs alone, and skips the trees that came to rest.
+    """
+    import genesis.engine.solvers.rigid.rigid_solver as rigid_solver
+    from genesis.engine.solvers.rigid.abd import mass_factor_amdgpu
+
+    if gs.backend != gs.amdgpu:
+        pytest.skip("AMDGPU-only path.")
+    monkeypatch.setattr(rigid_solver, "get_gpu_core_count", lambda: 1)
+    # Pin the monolith arm, which the performance dispatch could otherwise switch between the two rollouts
+    _orig_config_init = RigidConfig.__init__
+
+    def _force_monolith(self, *args, **kwargs):
+        kwargs["prefer_decomposed_solver"] = 0
+        _orig_config_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(RigidConfig, "__init__", _force_monolith)
+
+    scene = gs.Scene(
+        rigid_options=gs.options.RigidOptions(
+            use_hibernation=use_hibernation,
+            hibernation_thresh_vel=0.05 if use_hibernation else None,
+        ),
+        show_viewer=show_viewer,
+    )
+    scene.add_entity(gs.morphs.Plane())
+    robot = scene.add_entity(
+        gs.morphs.URDF(
+            file="urdf/go2/urdf/go2.urdf",
+            pos=(0.0, 0.0, 0.5),
+        ),
+    )
+    box = None
+    if has_box:
+        box = scene.add_entity(
+            gs.morphs.Box(
+                size=(0.1, 0.1, 0.1),
+                pos=(1.0, 0.0, 0.3),
+            ),
+        )
+    n_envs = 100
+    scene.build(n_envs=n_envs)
+    solver = scene.rigid_solver
+    # Guard against the test silently ceasing to exercise the AMDGPU path
+    fused_cap = mass_factor_amdgpu.fused_solve_cap(solver.rigid_config, solver.rigid_info.mass_mat_L, False)
+    assert mass_factor_amdgpu.register_factor_cap(solver.rigid_config, solver.rigid_info.mass_mat_L) > 0
+    assert (fused_cap > 0) != use_hibernation
+    rng = np.random.default_rng(0)
+    dofs_idx = np.arange(6, robot.n_dofs)
+    init_pos = tensor_to_array(robot.get_dofs_position(dofs_idx_local=dofs_idx))
+    init_pos = init_pos + rng.uniform(-0.1, 0.1, size=init_pos.shape)
+    box_pos = np.stack((np.full(n_envs, 1.0), rng.uniform(-0.5, 0.5, size=n_envs), np.full(n_envs, 0.3)), axis=-1)
+    perm = rng.permutation(n_envs)
+    results = []
+    for order in (np.arange(n_envs), perm):
+        scene.reset()
+        robot.set_dofs_position(init_pos[order], dofs_idx_local=dofs_idx)
+        if has_box:
+            box.set_pos(box_pos[order])
+        for _ in range(60):
+            scene.step()
+        result = [tensor_to_array(robot.get_qpos()), tensor_to_array(robot.get_dofs_velocity())]
+        if has_box:
+            result.append(tensor_to_array(box.get_qpos()))
+        results.append(result)
+    assert np.isfinite(results[0][0]).all() and np.isfinite(results[0][1]).all()
+    # The robot fell onto the plane and stands on it, and so does the box (half its size above the plane)
+    assert ((results[0][0][:, 2] > 0.05) & (results[0][0][:, 2] < 0.5)).all()
+    if has_box:
+        assert_allclose(results[0][2][:, 2], 0.05, tol=5e-3)
+    for value, value_perm in zip(*results):
+        assert_equal(value_perm, value[perm])
+    if use_hibernation:
+        # Some trees are asleep, so their factor was skipped
+        assert (qd_to_numpy(solver.rigid_info.n_awake_dofs) < solver.n_dofs).any()
+
+
+@pytest.mark.required
+@pytest.mark.performance_mode(True)
+@pytest.mark.parametrize("use_hibernation", [False, True])
+@pytest.mark.parametrize("backend", [gs.gpu])
+def test_amdgpu_register_mass_factor_matches_generic(use_hibernation, monkeypatch):
+    """One step from the same state gives the same mass factor, smooth acceleration and constrained acceleration whether
+    the forward dynamics runs the register-resident factor (fused with the smooth solve, or alone under hibernation) or
+    the generic scalar factor and solve (to float32 rounding), and the factor is the LDL^T of the mass matrix.
+
+    The generic passes are forced through the static config (mass matrix beyond the shared tile), every other static
+    choice unchanged. A free box adds a mass block smaller than the register tile. The Euler integrator leaves the
+    smooth factor in place (the implicit integrators refactor with the dof damping after the solve).
+    """
+    import genesis.engine.solvers.rigid.rigid_solver as rigid_solver
+    from genesis.engine.solvers.rigid.abd import mass_factor_amdgpu
+
+    if gs.backend != gs.amdgpu:
+        pytest.skip("AMDGPU-only path.")
+    monkeypatch.setattr(rigid_solver, "get_gpu_core_count", lambda: 1)
+    rigid_config_init_orig = RigidConfig.__init__
+    n_envs = 100
+    rng = np.random.default_rng(0)
+    values = []
+    for is_register_factor in (True, False):
+
+        def rigid_config_init(self, **kwargs):
+            kwargs["prefer_decomposed_solver"] = 0
+            if not is_register_factor:
+                kwargs["mass_matrix_fits_shared"] = False
+            rigid_config_init_orig(self, **kwargs)
+
+        monkeypatch.setattr(RigidConfig, "__init__", rigid_config_init)
+        scene = gs.Scene(
+            rigid_options=gs.options.RigidOptions(
+                integrator=gs.integrator.Euler,
+                constraint_solver=gs.constraint_solver.Newton,
+                iterations=1,
+                use_hibernation=use_hibernation,
+            ),
+            show_viewer=False,
+        )
+        scene.add_entity(gs.morphs.Plane())
+        robot = scene.add_entity(
+            gs.morphs.URDF(
+                file="urdf/go2/urdf/go2.urdf",
+                pos=(0.0, 0.0, 0.3),
+            ),
+        )
+        scene.add_entity(
+            gs.morphs.Box(
+                size=(0.1, 0.1, 0.1),
+                pos=(1.0, 0.0, 0.045),
+            ),
+        )
+        scene.build(n_envs=n_envs)
+        solver = scene.rigid_solver
+        register_cap = mass_factor_amdgpu.register_factor_cap(solver.rigid_config, solver.rigid_info.mass_mat_L)
+        assert (register_cap > 0) == is_register_factor
+        dofs_idx = np.arange(6, robot.n_dofs)
+        if is_register_factor:
+            init_pos = tensor_to_array(robot.get_dofs_position(dofs_idx_local=dofs_idx))
+            init_pos = init_pos + rng.uniform(-0.2, 0.2, size=init_pos.shape)
+        robot.set_dofs_position(init_pos, dofs_idx_local=dofs_idx)
+        scene.step()
+        mass_mat_L, mass_mat_D_inv = map(tensor_to_array, solver.get_mass_mat(decompose=True))
+        values.append(
+            [
+                mass_mat_L,
+                mass_mat_D_inv,
+                qd_to_numpy(solver.dyn_state.dofs.acc_smooth),
+                qd_to_numpy(solver.constraint_solver.constraint_state.qacc),
+            ]
+        )
+    # Same expressions in the same order, but compiled with fast math as one register-resident unit, so the two paths
+    # agree to float32 rounding relative to the magnitude of each quantity (measured worst 3.5e-7, on acc_smooth)
+    for value_register, value_generic in zip(*values):
+        assert_allclose(value_register, value_generic, atol=1e-6 * np.abs(value_generic).max())
+
+    # The LDL^T of the mass matrix the step factored, eliminating dofs from last to first within each mass block
+    mass_mat = tensor_to_array(solver.get_mass_mat()).astype(np.float64)
+    block_start = qd_to_numpy(solver.rigid_info.dofs_mass_block_start)
+    n_dofs = solver.n_dofs
+    is_in_block = (np.arange(n_dofs)[None, :] >= block_start[:, None]) & (
+        np.arange(n_dofs)[None, :] <= np.arange(n_dofs)[:, None]
+    )
+    factor = np.where(is_in_block, mass_mat, 0.0)
+    factor_D_inv = np.zeros((n_envs, n_dofs))
+    for i_d in range(n_dofs - 1, -1, -1):
+        factor_D_inv[:, i_d] = 1.0 / factor[:, i_d, i_d]
+        for j_d in range(i_d - 1, -1, -1):
+            a = factor[:, i_d, j_d] * factor_D_inv[:, i_d]
+            factor[:, j_d, : j_d + 1] -= a[:, None] * factor[:, i_d, : j_d + 1]
+            factor[:, i_d, j_d] = a
+    factor[:, np.arange(n_dofs), np.arange(n_dofs)] = 1.0
+    mass_mat_L, mass_mat_D_inv = values[0][:2]
+    # Single against double precision (measured worst 1.7e-7 of the largest entry, 1.1e-7 relative on D^-1)
+    assert_allclose(np.where(is_in_block, mass_mat_L, 0.0), factor, atol=5e-7 * np.abs(factor).max())
+    assert_allclose(mass_mat_D_inv, factor_D_inv, rtol=5e-7)
+
+
+@pytest.mark.required
+def test_amdgpu_register_mass_factor_dispatch():
+    from genesis.engine.solvers.rigid.abd import mass_factor_amdgpu
+
+    # The static configuration taking the register factor and the fused smooth solve, then each option or mass-matrix
+    # shape that keeps the generic passes
+    mass_kwargs = dict(mass_matrix_fits_shared=True, tiled_n_dofs_per_block=32)
+    mass_mat_L = torch.zeros((18, 18, 4))
+    rigid_config = _amdgpu_rigid_config(**mass_kwargs)
+    assert mass_factor_amdgpu.register_factor_cap(rigid_config, mass_mat_L) == 18
+    assert mass_factor_amdgpu.fused_solve_cap(rigid_config, mass_mat_L, False) == 18
+    assert mass_factor_amdgpu.fused_solve_cap(rigid_config, mass_mat_L, True) == 0
+    for key, value in (("use_hibernation", True), ("enable_fused_smooth_acc_solve", True)):
+        rigid_config = _amdgpu_rigid_config(**{**mass_kwargs, key: value})
+        assert mass_factor_amdgpu.register_factor_cap(rigid_config, mass_mat_L) == 18
+        assert mass_factor_amdgpu.fused_solve_cap(rigid_config, mass_mat_L, False) == 0
+    for key, value in (
+        ("backend", gs.cpu),
+        ("requires_grad", True),
+        ("enable_tiled_cholesky_mass_matrix", True),
+        ("enable_register_tiled_mass", True),
+        ("mass_matrix_fits_shared", False),
+        ("tiled_n_dofs_per_block", -1),
+    ):
+        rigid_config = _amdgpu_rigid_config(**{**mass_kwargs, key: value})
+        assert mass_factor_amdgpu.register_factor_cap(rigid_config, mass_mat_L) == 0
+        assert mass_factor_amdgpu.fused_solve_cap(rigid_config, mass_mat_L, False) == 0
+    rigid_config = _amdgpu_rigid_config(**mass_kwargs)
+    # Mass blocks capped by the shared tile, beyond the register budget, no static dof count
+    for mass_mat_L in (torch.zeros((32, 32, 4)), torch.zeros((0, 0, 4)), torch.zeros((18, 18)), None):
+        assert mass_factor_amdgpu.register_factor_cap(rigid_config, mass_mat_L) == 0
