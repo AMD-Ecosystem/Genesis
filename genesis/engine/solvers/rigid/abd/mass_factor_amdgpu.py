@@ -75,12 +75,6 @@ def func_factor_mass_block_regs_amdgpu(
             i_d = block_start + i_
             for j_ in qd.static(range(i_ + 1)):
                 u[i_, j_] = rigid_info.mass_mat[i_d, block_start + j_, i_b]
-            if qd.static(implicit_damping):
-                I_d = [i_d, i_b] if qd.static(rigid_config.batch_dofs_info) else i_d
-                u[i_, i_] = u[i_, i_] + dyn_info.dofs.damping[I_d] * rigid_info.substep_dt[None]
-                if qd.static(rigid_config.integrator == gs.integrator.implicitfast):
-                    if dyn_state.dofs.ctrl_mode[i_d, i_b] <= gs.CTRL_MODE.VELOCITY:
-                        u[i_, i_] = u[i_, i_] - dyn_info.dofs.act_bias[I_d][2] * rigid_info.substep_dt[None]
         else:
             u[i_, i_] = 1.0
 
