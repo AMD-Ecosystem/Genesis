@@ -2,6 +2,8 @@ import numpy as np
 import pytest
 import torch
 
+import quadrants as qd
+
 import genesis as gs
 import genesis.utils.geom as gu
 from genesis.engine.render_context import Lines
@@ -646,17 +648,22 @@ def test_set_sol_params(n_envs, batched, tol):
 # down to a few envs as in test_monolith_seed_oversaturated.
 @pytest.mark.performance_mode(True)
 @pytest.mark.parametrize("backend", [gs.gpu])
-def test_amdgpu_monolith_wave64_block(monkeypatch, show_viewer):
+def test_amdgpu_monolith_wave64_block(monkeypatch, capsys, show_viewer):
     """The per-env Newton monolith with 64-thread blocks on AMDGPU (one env per lane, a whole wave64 per block).
 
     100 envs span a full block of 64 envs and a partial one. The envs start from distinct joint positions, then from the
-    same ones permuted across the batch: the result of an env must not depend on its slot.
+    same ones permuted across the batch: the result of an env must not depend on its slot. The kernel profiler records
+    the block size of every launch of the monolith.
     """
     import genesis.engine.solvers.rigid.rigid_solver as rigid_solver
     from genesis.engine.solvers.rigid.data import RigidConfig
 
     if gs.backend != gs.amdgpu:
         pytest.skip("AMDGPU-only path.")
+    # The kernel profiler is a Quadrants init option, read from the environment by a fresh init
+    gs.destroy()
+    monkeypatch.setenv("QD_KERNEL_PROFILER", "1")
+    gs.init(backend=gs.gpu, precision="32", performance_mode=True, seed=0, logging_level="warning")
     monkeypatch.setattr(rigid_solver, "get_gpu_core_count", lambda: 1)
     # Pin the monolith arm, which the performance dispatch could otherwise switch between the two rollouts
     _orig_config_init = RigidConfig.__init__
@@ -679,9 +686,6 @@ def test_amdgpu_monolith_wave64_block(monkeypatch, show_viewer):
     )
     n_envs = 100
     scene.build(n_envs=n_envs)
-    solver = scene.rigid_solver
-    # Guard against the test silently ceasing to exercise the AMDGPU path
-    assert solver.rigid_config.prefer_decomposed_solver == 0
     rng = np.random.default_rng(0)
     dofs_idx = np.arange(6, robot.n_dofs)
     init_pos = tensor_to_array(robot.get_dofs_position(dofs_idx_local=dofs_idx))
@@ -700,3 +704,10 @@ def test_amdgpu_monolith_wave64_block(monkeypatch, show_viewer):
     assert ((qpos[:, 2] > 0.05) & (qpos[:, 2] < 0.5)).all()
     assert_equal(qpos_perm, qpos[perm])
     assert_equal(vel_perm, vel[perm])
+    # Every launch of the monolith ran 64-thread blocks (trace columns: start, time, regs, shared mem, grid, block)
+    capsys.readouterr()
+    qd.profiler.print_kernel_profiler_info("trace")
+    lines = [line for line in capsys.readouterr().out.splitlines() if "kernel_solve_monolith" in line]
+    block_sizes = {int(line.split("|")[5]) for line in lines}
+    assert lines
+    assert block_sizes == {64}
