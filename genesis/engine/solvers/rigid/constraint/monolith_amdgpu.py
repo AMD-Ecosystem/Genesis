@@ -247,12 +247,6 @@ def func_iter_env(i_b: int, constraint_state: ConstraintState):
 
 
 @qd.func
-def func_after(x, zero: int):
-    """zero (0), computed from x through an integer op the compiler cannot see through."""
-    return qd.bit_cast(x, qd.i32) & zero
-
-
-@qd.func
 def func_mass_blocks_full(i_b: int, rigid_info: RigidInfo, N: qd.template()):
     """Whether every dof's mass block spans the env's N dofs (one kinematic tree holding every dof)."""
     is_full = True
