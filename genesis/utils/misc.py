@@ -382,6 +382,18 @@ def get_gpu_block_shared_memory_bytes() -> int:
     return qd.lang.impl.get_max_shared_memory_bytes(is_lowerbound_ok=True)
 
 
+def get_gpu_env_saturation_count() -> int:
+    """Return the env count above which one-thread-per-env kernels beat their cooperative or tiled counterparts.
+
+    A CDNA compute unit hides memory latency by swapping up to 32 resident wave64 wavefronts. One thread per stream
+    processor leaves it one wave per SIMD, so AMD GPUs take the resident-thread capacity (SMs x 32 x 64). Other GPUs
+    keep get_gpu_core_count().
+    """
+    if gs.backend != gs.cpu and torch.cuda.is_available() and torch.version.hip:
+        return torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count * 32 * 64
+    return get_gpu_core_count()
+
+
 def get_gpu_shared_tile_sizes(max_n_sizes: int) -> tuple[int, ...]:
     """Return the ascending sizes s worth compiling for a shared tile of s x (s + 1) ``gs.qd_float`` on the active GPU.
 
