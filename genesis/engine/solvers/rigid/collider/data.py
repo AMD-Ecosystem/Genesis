@@ -200,8 +200,11 @@ class ColliderConfig(Config):
     n_contacts_per_convex_pair: int
     n_contacts_per_nonconvex_pair: int
     ccd_algorithm: int
-    # GPU core count, sizing the split narrow phase launches and scratch states
+    # GPU core count, which the multi-contact pass compares the work queue against to decide whether to split a pair
     gpu_cores: int
+    # Threads of the one-thread-per-core launches (the split narrow phase passes and the collision clear) and the size
+    # of their scratch states. It equals gpu_cores except on AMD, where it fills every SIMD of a compute unit.
+    gpu_threads: int
 
 
 # Sizes of the scratch of Gilbert-Johnson-Keerthi (GJK) and of the expanding polytope algorithm (EPA): the vertices,

@@ -394,6 +394,19 @@ def get_gpu_env_saturation_count() -> int:
     return get_gpu_core_count()
 
 
+def get_gpu_collider_thread_count() -> int:
+    """Return the number of threads the one-thread-per-core launches of the collision detection use.
+
+    NVIDIA hides latency with one warp per scheduler, which ``get_gpu_core_count()`` threads provide. A CDNA compute
+    unit holds four SIMDs, and ``get_gpu_core_count()`` threads fill a single wave64 per compute unit, a quarter of
+    what the SIMDs can overlap, so AMD GPUs launch four times as many. Other GPUs, and the CPU backend, keep
+    ``get_gpu_core_count()``.
+    """
+    if gs.backend != gs.cpu and torch.cuda.is_available() and torch.version.hip:
+        return 4 * get_gpu_core_count()
+    return get_gpu_core_count()
+
+
 def get_gpu_shared_tile_sizes(max_n_sizes: int) -> tuple[int, ...]:
     """Return the ascending sizes s worth compiling for a shared tile of s x (s + 1) ``gs.qd_float`` on the active GPU.
 

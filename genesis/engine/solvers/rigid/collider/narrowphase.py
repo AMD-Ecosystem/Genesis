@@ -4014,17 +4014,18 @@ def func_narrowphase_multicontact(
     so that each stage reads every slot the previous one wrote: the first unit of the pair stores contact 0, detecting
     it with Gilbert-Johnson-Keerthi (GJK) when the contact0 kernel left it so, then aims the perturbed detections at the
     corners of the contact patch around it (see func_contact_overlap_axes), then every unit runs its share of the
-    perturbed detections. While the GPU cores outnumber the work units, a pair splits into one unit per perturbed
-    detection, which read contact 0 and nothing of one another. A queue long enough to saturate the GPU keeps one unit
-    per pair, since the split then adds work without adding lanes, and so does the contact patch, which gathers the
-    contacts of a pair in its unit. A block claims as many pairs at once as it has units, which keeps the units of a
-    pair in the same block. Its first unit accepts the contacts after all detections finish. Axes and merge distances
-    stay in shared memory until acceptance. Every stage has one call site so the detection and outline compile once.
+    perturbed detections. While the GPU cores outnumber the work units (not the launch threads, which are four per core
+    on AMD), a pair splits into one unit per perturbed detection, which read contact 0 and nothing of one another. A
+    queue long enough to saturate the GPU keeps one unit per pair, since the split then adds work without adding lanes,
+    and so does the contact patch, which gathers the contacts of a pair in its unit. A block claims as many pairs at
+    once as it has units, which keeps the units of a pair in the same block. Its first unit accepts the contacts after
+    all detections finish. Axes and merge distances stay in shared memory until acceptance. Every stage has one call
+    site so the detection and outline compile once.
     """
     N_PERTURBATIONS = qd.static(4)
     BLOCK_DIM = qd.static(32)
     qd.loop_config(name="narrowphase_multicontact", block_dim=BLOCK_DIM)
-    for i_tid in range(collider_config.gpu_cores):
+    for i_tid in range(collider_config.gpu_threads):
         i_lane = i_tid % BLOCK_DIM
         sh_work_start = qd.simt.block.SharedArray((1,), gs.qd_int)
         sh_aim_axes = qd.simt.block.SharedArray((BLOCK_DIM, 4, 3), gs.qd_float)
@@ -4046,7 +4047,7 @@ def func_narrowphase_multicontact(
                 # instead of one atomic per block.
                 i_claim = qd.atomic_add(collider_state.work_queue.n_claimed[0], n_works_per_claim if i_lane == 0 else 0)
                 if i_lane == 0:
-                    n_blocks = (collider_config.gpu_cores + BLOCK_DIM - 1) // BLOCK_DIM
+                    n_blocks = (collider_config.gpu_threads + BLOCK_DIM - 1) // BLOCK_DIM
                     sh_work_start[0] = n_blocks * n_works_per_claim + i_claim
                 qd.simt.block.sync()
                 i_work_start = sh_work_start[0]
@@ -4239,7 +4240,7 @@ def func_narrowphase_contact0(
     errno: qd.Tensor,
 ):
     n_envs = collider_state.n_broad_pairs.shape[0]
-    n_chunks = (collider_config.gpu_cores + n_envs - 1) // n_envs
+    n_chunks = (collider_config.gpu_threads + n_envs - 1) // n_envs
     _grid_size = n_envs * n_chunks
     max_broad_pairs = collider_state.broad_collision_pairs.shape[0]
 
