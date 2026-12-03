@@ -26,6 +26,7 @@ from genesis.engine.solvers.rigid.data import DynInfo, DynState, RigidInfo
 from genesis.utils.data import ConfigItem, DataItem, iter_data, opt_in
 from genesis.utils.misc import (
     assign_indexed_tensor,
+    get_gpu_collider_thread_count,
     get_gpu_core_count,
     indices_to_mask,
     qd_to_numpy,
@@ -93,16 +94,18 @@ class Collider:
         self._n_terrain_threads = 1
         if self.collider_config.has_terrain and gs.backend != gs.cpu:
             self._n_terrain_threads = 2 * self.collider_config.gpu_cores
-        # The split narrowphase launches one thread per core, its contact0 pass rounding up to whole environments. An
-        # upper-bound estimate of the core count sizes these launches (Genesis-Embodied-AI/Genesis#2616). The scratch
-        # states of the passes run are opted in before the narrowphase sub-components build their scratch.
+        # The split narrowphase launches one thread per core (four per compute unit on AMD), its contact0 pass rounding
+        # up to whole environments. An upper-bound estimate of the core count sizes these launches
+        # (Genesis-Embodied-AI/Genesis#2616). The scratch states of the passes run are opted in before the narrowphase
+        # sub-components build their scratch.
         if self._use_split_narrowphase:
-            gpu_cores = self.collider_config.gpu_cores
-            n_contact0_threads = self._solver.n_envs_ * ((gpu_cores + self._solver.n_envs_ - 1) // self._solver.n_envs_)
+            gpu_threads = self.collider_config.gpu_threads
+            n_envs = self._solver.n_envs_
+            n_contact0_threads = n_envs * ((gpu_threads + n_envs - 1) // n_envs)
             opt_in(MPRScratch.contact0, workers=n_contact0_threads)
-            opt_in(MPRScratch.multicontact, workers=max(gpu_cores, self._n_terrain_threads))
+            opt_in(MPRScratch.multicontact, workers=max(gpu_threads, self._n_terrain_threads))
             opt_in(GJKScratch.contact0, workers=n_contact0_threads)
-            opt_in(GJKScratch.multicontact, workers=gpu_cores)
+            opt_in(GJKScratch.multicontact, workers=gpu_threads)
         else:
             if self.collider_config.has_terrain:
                 opt_in(MPRScratch.multicontact, workers=self._n_terrain_threads)
@@ -255,6 +258,7 @@ class Collider:
 
         self.collider_config = ColliderConfig(
             gpu_cores=get_gpu_core_count(),
+            gpu_threads=get_gpu_collider_thread_count(),
             has_terrain=has_terrain,
             # Outside performance mode the convex narrowphase and the contact sort it gates are always compiled in, the
             # narrowphase finding nothing in a scene whose convex pairs all take a box specialization.
