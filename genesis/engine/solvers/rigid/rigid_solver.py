@@ -46,7 +46,7 @@ from genesis.utils.misc import (
     DeprecationError,
     assign_indexed_tensor,
     broadcast_tensor,
-    get_gpu_core_count,
+    get_gpu_env_saturation_count,
     get_gpu_shared_tile_sizes,
     indices_to_mask,
     qd_to_numpy,
@@ -582,7 +582,7 @@ class RigidSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
             gs.backend != gs.cpu and not sparse_solve and (self.n_dofs >= 16 or (is_generic and self.n_dofs > 0))
         )
         enable_cooperative_constraint_kernels = enable_tiled_island_seed and (
-            is_generic or self.n_envs_ <= get_gpu_core_count()
+            is_generic or self.n_envs_ <= get_gpu_env_saturation_count()
         )
         # The noslip sweep of an island is the last one-thread process of the cooperative regime, so its block-per-island
         # variant takes the same bound (see func_noslip in noslip.py).
@@ -625,7 +625,7 @@ class RigidSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
                         links_group_idx[group_links] * self.n_links + links_level[group_links], return_counts=True
                     )
                     n_lane_steps = n_lanes_per_env * (-(-levels_n_links // n_lanes_per_env)).sum() * self.n_envs_
-                    enable_level_sweep &= bool(n_lane_steps <= groups_n_links.max() * get_gpu_core_count())
+                    enable_level_sweep &= bool(n_lane_steps <= groups_n_links.max() * get_gpu_env_saturation_count())
 
         rigid_config = dict(
             backend=gs.backend,
@@ -650,7 +650,7 @@ class RigidSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
             solver_type=self._options.constraint_solver,
             broadphase_traversal=self._resolve_broadphase_traversal(),
             # Parallelize init over (constraints, envs) when envs alone don't saturate the GPU.
-            parallel_init=(gs.backend != gs.cpu and (is_generic or self.n_envs <= get_gpu_core_count())),
+            parallel_init=(gs.backend != gs.cpu and (is_generic or self.n_envs <= get_gpu_env_saturation_count())),
             enable_level_sweep=enable_level_sweep,
             enable_tiled_island_seed=enable_tiled_island_seed,
             enable_cooperative_constraint_kernels=enable_cooperative_constraint_kernels,
@@ -698,7 +698,7 @@ class RigidSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
             # exceed any single entity (see attach).
             max_block_dofs = int((dofs_mass_block_end - dofs_mass_block_start).max()) if self.n_dofs else 0
             if gs.backend != gs.cpu:
-                max_tiled_envs = get_gpu_core_count()
+                max_tiled_envs = get_gpu_env_saturation_count()
                 envs_undersaturate = self.n_envs <= max_tiled_envs
 
                 # Register tile of the mass-matrix Cholesky kernels and unit of the island tile caps, see
