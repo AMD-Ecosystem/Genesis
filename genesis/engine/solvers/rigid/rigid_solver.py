@@ -952,6 +952,15 @@ class RigidSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
                     enable_tiled_cholesky_mass_matrix and is_mass_matrix_in_shared and not self._requires_grad
                 )
 
+                # The env-minor seed stages the lower triangle of the Hessian block and the solution of each of 32 envs
+                # in a shared tile of these sizes (see _func_solve_seed_env_minor)
+                env_minor_seed_tile_size = 0
+                if gs.backend == gs.amdgpu and has_scalar_seed_factor and self.n_dofs <= island_tile_cap_last:
+                    n_words_env = (self.n_dofs * (self.n_dofs + 3) // 2) | 1
+                    env_minor_seed_tile_size = min(
+                        (size for size in shared_tile_sizes if size * (size + 1) >= 32 * n_words_env), default=0
+                    )
+
                 n_gpu_units = max(get_gpu_core_count() // get_gpu_cores_per_unit(), 1)
                 # Route above-cap Newton solves to the wave-batched multi-block path when envs alone undersaturate the
                 # GPU or total dofs exceed 4x the tile cap (where zero-tile skipping and coalesced TRSV beat the dense
@@ -978,6 +987,7 @@ class RigidSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
                     # last cap (see func_factor_solve_above_cap_per_island) are dead code and stay uncompiled.
                     has_island_above_tile_cap=self.n_dofs > island_tile_cap_last,
                     enable_multiblock_island_factor=enable_multiblock_island_factor,
+                    env_minor_seed_tile_size=env_minor_seed_tile_size,
                 )
 
                 # Without the multi-block above-cap path, one thread block assembles and factors an island above the
@@ -1021,6 +1031,22 @@ class RigidSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
             not self._enable_mujoco_compatibility
             and rigid_config["solver_type"] == gs.constraint_solver.Newton
             and self._jacobi_mass_spread_bound() > mass_spread_threshold
+        )
+        # Above the cooperative bound, the per-env seed of a single-island Newton solve factors env-leading Hessian
+        # blocks one env per lane, each dependent load an uncoalesced round trip. On AMDGPU the env-minor seed assembles
+        # the blocks with coalesced loads and factors them in a shared tile, whose odd stride keeps the 4-byte words of
+        # the envs of a wave on distinct banks. It covers the raw dense Hessian of the pyramidal cone.
+        rigid_config["enable_env_minor_island_seed"] = (
+            gs.backend == gs.amdgpu
+            and gs.qd_float == qd.f32
+            and has_scalar_seed_factor
+            and rigid_config["solver_type"] == gs.constraint_solver.Newton
+            and not self._requires_grad
+            and not enable_constraint_env_first
+            and not self._enable_mujoco_compatibility
+            and self._options.friction_cone != gs.friction_cone.elliptic
+            and not rigid_config["enable_jacobi_equilibration"]
+            and rigid_config["env_minor_seed_tile_size"] > 0
         )
         self.rigid_config = RigidConfig(**rigid_config)
         # Whether a fresh mass matrix spares a substep its assembly, which the substep then asks for (see
