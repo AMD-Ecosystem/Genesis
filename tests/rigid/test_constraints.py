@@ -3,10 +3,12 @@ import pytest
 import torch
 
 import genesis as gs
+import genesis.engine.solvers.rigid.rigid_solver as rigid_solver
 import genesis.utils.geom as gu
 from genesis.engine.render_context import Lines
+from genesis.engine.solvers.rigid.data import RigidConfig
 from genesis.recorders.trajectory import TRAJECTORY_FORMAT, Trajectory
-from genesis.utils.misc import tensor_to_array
+from genesis.utils.misc import qd_to_numpy, tensor_to_array
 
 from ..utils.assertions import assert_allclose, assert_equal
 
@@ -702,3 +704,69 @@ def test_set_sol_params(n_envs, batched, tol):
     equality_b.set_sol_params([0.04, 0.7, 0.0, 0.0, 0.0, 0.0, 0.0])
     assert_allclose(equality_a.get_sol_params(), [0.03, 0.6, 1e-4, 1e-4, 0.0, 1e-4, 1.0], tol=tol)
     assert_allclose(equality_b.get_sol_params(), [0.04, 0.7, 1e-4, 1e-4, 0.0, 1e-4, 1.0], tol=tol)
+
+
+@pytest.mark.required
+# The env-minor solve init runs above the cooperative bound alone, which a core count of 1 brings down to a few envs
+@pytest.mark.performance_mode(True)
+@pytest.mark.parametrize("n_envs, is_multi_island", [(3, False), (6, True), (100, False)])
+@pytest.mark.parametrize("backend", [gs.amdgpu])
+def test_solve_init_env_minor_vs_generic(n_envs, is_multi_island, monkeypatch):
+    # One Newton iteration from the same state through the env-minor solve init and through the one-thread-per-env
+    # passes. The env counts take each count of lanes per env, and 100 envs span a full block of 64 envs and a partial
+    # one. A far box makes every env hold two islands, whose force gather takes the sparse scatter.
+    monkeypatch.setattr(rigid_solver, "get_gpu_core_count", lambda: 1)
+    rigid_config_init_orig = RigidConfig.__init__
+    dofs_pos_delta = np.random.default_rng(0).uniform(-0.2, 0.2, size=(n_envs, 12))
+    values = []
+    for enable_env_minor_solve_init in (True, False):
+        # Static configs are immutable, so the pass is forced off where the solver constructs its config, which also
+        # pins the monolith arm that the performance dispatch could switch between the two scenes
+        def rigid_config_init(self, **kwargs):
+            kwargs["prefer_decomposed_solver"] = 0
+            if not enable_env_minor_solve_init:
+                kwargs["enable_env_minor_solve_init"] = False
+            rigid_config_init_orig(self, **kwargs)
+
+        monkeypatch.setattr(RigidConfig, "__init__", rigid_config_init)
+        scene = gs.Scene(
+            rigid_options=gs.options.RigidOptions(
+                iterations=1,
+            ),
+            show_viewer=False,
+        )
+        scene.add_entity(gs.morphs.Plane())
+        robot = scene.add_entity(
+            gs.morphs.URDF(
+                file="urdf/go2/urdf/go2.urdf",
+                pos=(0.0, 0.0, 0.3),
+            ),
+        )
+        if is_multi_island:
+            scene.add_entity(
+                gs.morphs.Box(
+                    size=(0.1, 0.1, 0.1),
+                    pos=(2.0, 0.0, 0.045),
+                ),
+            )
+        scene.build(n_envs=n_envs)
+        solver = scene.rigid_solver
+        constraint_state = solver.constraint_solver.constraint_state
+        assert solver.rigid_config.enable_env_minor_solve_init == enable_env_minor_solve_init
+        dofs_idx = np.arange(6, robot.n_dofs)
+        robot.set_dofs_frictionloss(0.05, dofs_idx_local=dofs_idx)
+        dofs_pos = tensor_to_array(robot.get_dofs_position(dofs_idx_local=dofs_idx)) + dofs_pos_delta
+        robot.set_dofs_position(dofs_pos, dofs_idx_local=dofs_idx)
+        scene.step()
+        assert (qd_to_numpy(constraint_state.n_rows) > 0).all()
+        values.append(
+            [
+                qd_to_numpy(constraint_state.Jaref),
+                qd_to_numpy(constraint_state.efc_force),
+                qd_to_numpy(constraint_state.qfrc_constraint),
+                qd_to_numpy(constraint_state.cost),
+                qd_to_numpy(constraint_state.qacc),
+            ]
+        )
+    for value_env_minor, value_generic in zip(*values):
+        assert_equal(value_env_minor, value_generic)
