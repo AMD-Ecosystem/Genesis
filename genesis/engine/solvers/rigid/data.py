@@ -612,9 +612,13 @@ class RigidConfig(Config):
     # Hessian, where the block exceeds shared memory. It requires every entity to be one mass block, and its tiles are
     # 32 wide, a block exceeding shared memory spanning well over 48 dofs.
     enable_register_tiled_mass: bool = False
-    # Whether the shared-memory mass factor also solves the smooth acceleration against the factor it holds, after the
-    # force passes, in place of func_compute_qacc. See its resolution in the rigid solver.
+    # Whether the shared-memory or thread-local mass factor also solves the smooth acceleration against the factor it
+    # holds, after the force passes, in place of func_compute_qacc. See its resolution in the rigid solver.
     enable_fused_smooth_acc_solve: bool = False
+    # Whether the one-thread mass factor holds each mass block in a thread-local array (see func_factor_mass_tree_local)
+    # of max_dofs_per_local_block rows. See its resolution in the rigid solver.
+    enable_local_mass_factor: bool = False
+    max_dofs_per_local_block: int = 0
     # Whether kernel_solve_init seeds the factor of every island with the tiled per-island kernels, else one env per
     # thread (see has_per_env_solve_seed). See its resolution in the rigid solver.
     enable_tiled_island_seed: bool = False

@@ -908,6 +908,82 @@ def func_factor_mass_tree(
 
 
 @qd.func
+def func_factor_mass_tree_local(
+    i_t: int, i_b: int, dyn_state: DynState, rigid_info: RigidInfo, rigid_config: qd.template()
+):
+    """Factor the mass blocks of one kinematic tree on a single thread, then solve its smooth acceleration.
+
+    It runs the elimination of func_factor_mass_tree and the substitutions of func_solve_mass_block, each block of the
+    tree being read once from the mass matrix into a thread-local array and solved against the factor it holds. A
+    sleeping tree keeps the acceleration it was put to sleep with (see func_compute_qacc).
+    """
+    MAX_DOFS = qd.static(rigid_config.max_dofs_per_local_block)
+
+    is_awake = func_is_awake_tree(i_t, i_b, dyn_state, rigid_info, rigid_config)
+    if func_is_mass_mat_assembled(i_b, is_awake, rigid_info, rigid_config):
+        i_d_tree_start = rigid_info.trees_dof_start[i_t]
+        i_d_tree_end = i_d_tree_start + rigid_info.trees_n_dofs[i_t]
+        for i_d_start in range(i_d_tree_start, i_d_tree_end):
+            if rigid_info.dofs_mass_block_start[i_d_start] == i_d_start:
+                n_dofs_block = rigid_info.dofs_mass_block_end[i_d_start] - i_d_start
+
+                # The block lives in a thread-local array indexed at runtime, so that the loops of the factor and of
+                # the substitutions stay loops in the compiled kernel
+                mass_mat_block = qd.Matrix.zero(gs.qd_float, MAX_DOFS, MAX_DOFS)
+                for i_d_ in range(n_dofs_block):
+                    for j_d_ in range(i_d_ + 1):
+                        mass_mat_block[i_d_, j_d_] = rigid_info.mass_mat[i_d_start + i_d_, i_d_start + j_d_, i_b]
+
+                # In-place LDL^T, eliminating dofs from last to first (see func_factor_mass_tree)
+                for i_d_rev_ in range(n_dofs_block):
+                    i_d_ = n_dofs_block - 1 - i_d_rev_
+                    D_inv = 1.0 / mass_mat_block[i_d_, i_d_]
+                    mass_mat_block[i_d_, i_d_] = D_inv
+                    for j_d_rev_ in range(i_d_):
+                        j_d_ = i_d_ - 1 - j_d_rev_
+                        L_ij = mass_mat_block[i_d_, j_d_] * D_inv
+                        for k_d_ in range(j_d_ + 1):
+                            mass_mat_block[j_d_, k_d_] = mass_mat_block[j_d_, k_d_] - L_ij * mass_mat_block[i_d_, k_d_]
+                        mass_mat_block[i_d_, j_d_] = L_ij
+
+                    i_d = i_d_start + i_d_
+                    rigid_info.mass_mat_D_inv[i_d, i_b] = D_inv
+                    for j_d_ in range(i_d_):
+                        rigid_info.mass_mat_L[i_d, i_d_start + j_d_, i_b] = mass_mat_block[i_d_, j_d_]
+                    rigid_info.mass_mat_L[i_d, i_d, i_b] = 1.0
+
+                if is_awake:
+                    # The substitutions of func_solve_mass_block, whose entries off the chain of mass parents of a dof
+                    # are exact zeros of the factor
+                    acc_block = qd.Vector.zero(gs.qd_float, MAX_DOFS)
+                    for i_d_ in range(n_dofs_block):
+                        acc_block[i_d_] = dyn_state.dofs.qf_smooth[i_d_start + i_d_, i_b]
+
+                    # Step 1: Solve w st. L^T @ w = y
+                    for i_d_rev_ in range(n_dofs_block):
+                        i_d_ = n_dofs_block - 1 - i_d_rev_
+                        acc_i = acc_block[i_d_]
+                        for j_d_rev_ in range(i_d_):
+                            j_d_ = i_d_ - 1 - j_d_rev_
+                            acc_block[j_d_] = acc_block[j_d_] - mass_mat_block[i_d_, j_d_] * acc_i
+
+                    # Step 2: z = D^{-1} w, D^{-1} being on the diagonal of the block
+                    for i_d_ in range(n_dofs_block):
+                        acc_block[i_d_] = acc_block[i_d_] * mass_mat_block[i_d_, i_d_]
+
+                    # Step 3: Solve x st. L @ x = z
+                    for i_d_ in range(n_dofs_block):
+                        acc_i = acc_block[i_d_]
+                        for j_d_rev_ in range(i_d_):
+                            j_d_ = i_d_ - 1 - j_d_rev_
+                            acc_i = acc_i - mass_mat_block[i_d_, j_d_] * acc_block[j_d_]
+                        acc_block[i_d_] = acc_i
+
+                    for i_d_ in range(n_dofs_block):
+                        dyn_state.dofs.acc_smooth[i_d_start + i_d_, i_b] = acc_block[i_d_]
+
+
+@qd.func
 def func_factor_mass_tree_shared(
     tid: int,
     i_t: int,
@@ -1093,7 +1169,10 @@ def func_factor_mass(
     elif qd.static(not rigid_config.enable_tiled_cholesky_mass_matrix or rigid_config.backend == gs.cpu):
         qd.loop_config(name="factor_mass", serialize=rigid_config.para_level < gs.PARA_LEVEL.PARTIAL)
         for i_t, i_b in qd.ndrange(n_trees, B, axes=qd.static(eoa(rigid_info.mass_mat_L))):
-            func_factor_mass_tree(i_t, i_b, dyn_state, dyn_info, rigid_info, rigid_config, implicit_damping)
+            if qd.static(rigid_config.enable_local_mass_factor and not implicit_damping):
+                func_factor_mass_tree_local(i_t, i_b, dyn_state, rigid_info, rigid_config)
+            else:
+                func_factor_mass_tree(i_t, i_b, dyn_state, dyn_info, rigid_info, rigid_config, implicit_damping)
     else:
         BLOCK_DIM = qd.static(32)
         qd.loop_config(name="factor_mass", block_dim=BLOCK_DIM)
