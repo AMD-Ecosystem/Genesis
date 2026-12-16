@@ -624,6 +624,12 @@ class RigidConfig(Config):
     # Whether the seed kernel assembles the Hessian of a single-island scene too large for the cooperative factor, which
     # the monolith factors with the scalar dense Cholesky (see _kernel_solve_monolith)
     has_scalar_seed_factor: bool = False
+    # Whether the seed of has_scalar_seed_factor assembles the Hessian blocks and factors them in shared memory several
+    # lanes per env, the envs of a block adjacent in memory (see _func_solve_seed_env_minor). See its resolution in the
+    # rigid solver.
+    enable_env_minor_island_seed: bool = False
+    # Size of the shared tile of the env-minor seed, one of get_gpu_shared_tile_sizes
+    env_minor_seed_tile_size: int = 0
     # Whether the constraint solver runs the subgroup-cooperative GPU kernels (linesearch refinement, friction rows,
     # mass-matrix assembly) on environment-first arrays (see COOPERATIVE)
     enable_cooperative_constraint_kernels: bool = False

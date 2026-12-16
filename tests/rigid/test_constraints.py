@@ -2,9 +2,15 @@ import numpy as np
 import pytest
 import torch
 
+import quadrants as qd
+
 import genesis as gs
+import genesis.engine.solvers.rigid.rigid_solver as rigid_solver
 import genesis.utils.geom as gu
 from genesis.engine.render_context import Lines
+from genesis.engine.solvers.rigid.constraint import solver as constraint_solver
+from genesis.engine.solvers.rigid.constraint.data import ConstraintState
+from genesis.engine.solvers.rigid.data import RigidConfig
 from genesis.recorders.trajectory import TRAJECTORY_FORMAT, Trajectory
 from genesis.utils.misc import tensor_to_array
 
@@ -702,3 +708,90 @@ def test_set_sol_params(n_envs, batched, tol):
     equality_b.set_sol_params([0.04, 0.7, 0.0, 0.0, 0.0, 0.0, 0.0])
     assert_allclose(equality_a.get_sol_params(), [0.03, 0.6, 1e-4, 1e-4, 0.0, 1e-4, 1.0], tol=tol)
     assert_allclose(equality_b.get_sol_params(), [0.04, 0.7, 1e-4, 1e-4, 0.0, 1e-4, 1.0], tol=tol)
+
+
+@pytest.mark.required
+# The env-minor seed runs above the cooperative bound alone, which a core count of 1 brings down to a few envs
+@pytest.mark.performance_mode(True)
+@pytest.mark.parametrize("use_hibernation, is_factor_shifted", [(False, False), (True, False), (False, True)])
+@pytest.mark.parametrize("backend", [gs.amdgpu])
+def test_island_seed_env_minor_vs_generic(use_hibernation, is_factor_shifted, monkeypatch, show_viewer):
+    # One Newton iteration from the same state through the env-minor assembly and seed and through the generic ones.
+    # 100 envs span a full block of 64 envs and a partial one, and the robot of the first env starts in the air, free of
+    # constraints. A Hessian block made indefinite after its assembly breaks the unshifted factor of every env down, so
+    # both seeds take the same shifted retries, which assemble the block anew.
+    monkeypatch.setattr(rigid_solver, "get_gpu_core_count", lambda: 1)
+    rigid_config_init_orig = RigidConfig.__init__
+    if is_factor_shifted:
+        func_wrap_cone_hessian_orig = constraint_solver.func_wrap_cone_hessian
+
+        @qd.func
+        def func_wrap_cone_hessian(
+            constraint_state: ConstraintState, rigid_config: qd.template(), is_removal: qd.template(), is_enabled: bool
+        ):
+            func_wrap_cone_hessian_orig(constraint_state, rigid_config, is_removal, is_enabled)
+            if qd.static(not is_removal):
+                for i_b in range(constraint_state.nt_H.shape[0]):
+                    constraint_state.nt_H[i_b, 0, 0] = -1.0
+
+        monkeypatch.setattr(constraint_solver, "func_wrap_cone_hessian", func_wrap_cone_hessian)
+    n_envs = 100
+    dofs_pos_delta = np.random.default_rng(0).uniform(-0.2, 0.2, size=(n_envs, 12))
+    values = []
+    for enable_env_minor_island_seed in (True, False):
+        # Static configs are immutable, so the seed is forced off where the solver constructs its config, which also
+        # pins the monolith arm that the performance dispatch could switch between the two scenes
+        def rigid_config_init(self, **kwargs):
+            kwargs["prefer_decomposed_solver"] = 0
+            if not enable_env_minor_island_seed:
+                kwargs["enable_env_minor_island_seed"] = False
+            rigid_config_init_orig(self, **kwargs)
+
+        monkeypatch.setattr(RigidConfig, "__init__", rigid_config_init)
+        scene = gs.Scene(
+            rigid_options=gs.options.RigidOptions(
+                iterations=1,
+                use_hibernation=use_hibernation,
+            ),
+            viewer_options=gs.options.ViewerOptions(
+                camera_pos=(1.5, -1.5, 1.0),
+                camera_lookat=(0.0, 0.0, 0.4),
+            ),
+            show_viewer=show_viewer,
+        )
+        scene.add_entity(gs.morphs.Plane())
+        robot = scene.add_entity(
+            gs.morphs.URDF(
+                file="urdf/go2/urdf/go2.urdf",
+                pos=(0.0, 0.0, 0.3),
+            ),
+        )
+        scene.build(n_envs=n_envs)
+        assert scene.rigid_solver.rigid_config.enable_env_minor_island_seed == enable_env_minor_island_seed
+        dofs_idx = np.arange(6, robot.n_dofs)
+        dofs_pos = tensor_to_array(robot.get_dofs_position(dofs_idx_local=dofs_idx)) + dofs_pos_delta
+        # The joints of the robot in the air sit mid-range, clear of their limits
+        dofs_limit = np.stack([tensor_to_array(limit) for limit in robot.get_dofs_limit(dofs_idx_local=dofs_idx)])
+        dofs_pos[0] = np.broadcast_to(dofs_limit.mean(axis=0), dofs_pos.shape)[0]
+        robot.set_dofs_position(dofs_pos, dofs_idx_local=dofs_idx)
+        robot.set_pos(np.array([[0.0, 0.0, 1.0]]), envs_idx=[0])
+        scene.step()
+        links_net_contact_force = tensor_to_array(robot.get_links_net_contact_force())
+        assert_allclose(links_net_contact_force[0], 0.0, tol=gs.EPS)
+        assert (np.abs(links_net_contact_force[1:]).sum(axis=(1, 2)) > 0.0).all()
+        values.append(
+            [
+                tensor_to_array(robot.get_dofs_acc()),
+                tensor_to_array(robot.get_dofs_velocity()),
+                tensor_to_array(robot.get_dofs_position()),
+                links_net_contact_force,
+            ]
+        )
+    for value_env_minor, value_generic in zip(*values):
+        if is_factor_shifted:
+            # The shifted retries take the generic assembly and factor in both runs
+            assert_equal(value_env_minor, value_generic)
+        else:
+            # The env-minor assembly sums the terms of each entry in the generic order, but in its own registers, so the
+            # two runs agree to single precision rounding relative to the magnitude of each quantity
+            assert_allclose(value_env_minor, value_generic, atol=5e-6 * np.abs(value_generic).max())

@@ -5653,6 +5653,213 @@ def func_initialize_Ma(Ma: qd.Tensor, qacc: qd.Tensor, rigid_info: RigidInfo, ri
 
 
 @qd.func
+def _func_island_hessian_assemble_env_minor(constraint_state: ConstraintState, rigid_info: RigidInfo):
+    """Assemble the Hessian block M + J.T @ D @ J of the one island of every env into nt_H, several lanes per env.
+
+    Each entry takes the terms of func_hessian_assemble_block_per_island in the same order: the mass entry, then per
+    tile of ROW_TILE rows holding an active row, the sum from zero of the products of its active rows in row order, each
+    Jacobian row scaled by the square root of its weight.
+    """
+    B = constraint_state.jac.shape[2]
+    # The 64 lanes of a wave serve 64 consecutive envs, whose entries of a row are consecutive words of the env-last
+    # arrays. The N_LANES waves of a block share the TILE_DIM x TILE_DIM tiles of the lower triangle of these envs, each
+    # summed in registers.
+    N_ENVS_WAVE = qd.static(64)
+    N_LANES = qd.static(4)
+    BLOCK_DIM = qd.static(N_ENVS_WAVE * N_LANES)
+    TILE_DIM = qd.static(4)
+    # The rows of a tile of the generic assembly (see func_island_hessian_assemble_all)
+    ROW_TILE = qd.static(32)
+    qd.loop_config(name="island_hessian_assemble_env_minor", block_dim=BLOCK_DIM)
+    for i_blk, tid in qd.ndrange((B + N_ENVS_WAVE - 1) // N_ENVS_WAVE, BLOCK_DIM):
+        i_b = i_blk * N_ENVS_WAVE + tid % N_ENVS_WAVE
+        i_lane = tid // N_ENVS_WAVE
+        # The generic assembly resets the breakdown flag of the tiled factor, which a scene seeding per env never runs
+        if i_b == 0 and i_lane == 0:
+            constraint_state.has_indefinite_island[None] = 0
+        if i_b < B:
+            if constraint_state.n_rows[i_b] > 0 and constraint_state.is_improved[i_b]:
+                if constraint_state.island.is_improved[0, i_b]:
+                    n_dofs = constraint_state.nt_H.shape[1]
+                    n_tiles = (n_dofs + TILE_DIM - 1) // TILE_DIM
+                    i_row_start = constraint_state.island.row_slices.start[0, i_b]
+                    n_rows = constraint_state.island.row_slices.n_items[0, i_b]
+                    for i_chunk_ in range((n_tiles * (n_tiles + 1) // 2 + N_LANES - 1) // N_LANES):
+                        i_flat = i_chunk_ * N_LANES + i_lane
+                        if i_flat < n_tiles * (n_tiles + 1) // 2:
+                            i_tile, j_tile = func_linear_to_lower_tri(i_flat)
+                            hess = qd.Matrix.zero(gs.qd_float, TILE_DIM, TILE_DIM)
+                            for i in qd.static(range(TILE_DIM)):
+                                for j in qd.static(range(TILE_DIM)):
+                                    i_d = i_tile * TILE_DIM + i
+                                    j_d = j_tile * TILE_DIM + j
+                                    if i_d < n_dofs and j_d <= i_d:
+                                        hess[i, j] = rigid_info.mass_mat[i_d, j_d, i_b]
+                            for j_chunk_ in range((n_rows + ROW_TILE - 1) // ROW_TILE):
+                                hess_chunk = qd.Matrix.zero(gs.qd_float, TILE_DIM, TILE_DIM)
+                                n_active = 0
+                                for i_row_ in range(j_chunk_ * ROW_TILE, qd.min((j_chunk_ + 1) * ROW_TILE, n_rows)):
+                                    i_row = i_row_start + i_row_
+                                    if constraint_state.is_active[i_row, i_b]:
+                                        weight = qd.sqrt(constraint_state.efc_D[i_row, i_b])
+                                        # A dof past the block reads the last one, its products landing in entries
+                                        # left unwritten
+                                        jac_i = qd.Vector.zero(gs.qd_float, TILE_DIM)
+                                        jac_j = qd.Vector.zero(gs.qd_float, TILE_DIM)
+                                        for i in qd.static(range(TILE_DIM)):
+                                            i_d = qd.min(i_tile * TILE_DIM + i, n_dofs - 1)
+                                            j_d = qd.min(j_tile * TILE_DIM + i, n_dofs - 1)
+                                            jac_i[i] = constraint_state.jac[i_row, i_d, i_b] * weight
+                                            jac_j[i] = constraint_state.jac[i_row, j_d, i_b] * weight
+                                        hess_chunk = hess_chunk + jac_i.outer_product(jac_j)
+                                        n_active = n_active + 1
+                                if n_active > 0:
+                                    hess = hess + hess_chunk
+                            for i in qd.static(range(TILE_DIM)):
+                                for j in qd.static(range(TILE_DIM)):
+                                    i_d = i_tile * TILE_DIM + i
+                                    j_d = j_tile * TILE_DIM + j
+                                    if i_d < n_dofs and j_d <= i_d:
+                                        constraint_state.nt_H[i_b, i_d, j_d] = hess[i, j]
+
+
+@qd.func
+def _func_solve_seed_env_minor(
+    dyn_state: DynState,
+    island_state: IslandState,
+    constraint_state: ConstraintState,
+    rigid_info: RigidInfo,
+    rigid_config: qd.template(),
+):
+    """Run func_solve_seed_per_env on the assembled Hessian blocks of a single-island scene, the factor and the gradient
+    solve of several envs at a time in shared memory.
+
+    The factor and the solve take the operations of func_cholesky_factor_direct_per_island and of
+    func_update_gradient_per_env in the same order. An env whose unshifted factor breaks down takes the shifted retries
+    of func_hessian_and_cholesky_factor_direct_per_island.
+    """
+    B = constraint_state.jac.shape[2]
+    # The blocks of nt_H are env-leading, so the N_ENVS_BLOCK envs of a block are one contiguous span of nt_H, staged in
+    # and out with coalesced loads and stores. N_LANES lanes serve an env, each updating the rows of the factor it owns,
+    # with one barrier per column. The shared tile holds the lower triangle of each env then its solution, at an odd
+    # stride that keeps the 4-byte words of the envs of a wave on distinct banks.
+    N_ENVS_BLOCK = qd.static(32)
+    N_LANES = qd.static(2)
+    BLOCK_DIM = qd.static(N_ENVS_BLOCK * N_LANES)
+    SH_STRIDE = qd.static(
+        ((rigid_config.env_minor_seed_tile_size * (rigid_config.env_minor_seed_tile_size + 1)) // N_ENVS_BLOCK - 1) | 1
+    )
+    qd.loop_config(name="solve_seed_env_minor", block_dim=BLOCK_DIM)
+    for i_blk, tid in qd.ndrange((B + N_ENVS_BLOCK - 1) // N_ENVS_BLOCK, BLOCK_DIM):
+        sh_H = qd.simt.block.SharedArray((N_ENVS_BLOCK * SH_STRIDE,), gs.qd_float)
+        n_dofs = constraint_state.nt_H.shape[1]
+        i_b_start = i_blk * N_ENVS_BLOCK
+        i_b = i_b_start + tid % N_ENVS_BLOCK
+        i_lane = tid // N_ENVS_BLOCK
+        i_sh_start = (tid % N_ENVS_BLOCK) * SH_STRIDE
+        # The solution follows the lower triangle of the env in the tile
+        i_sh_x_start = i_sh_start + n_dofs * (n_dofs + 1) // 2
+        # A fully-asleep env has no awake DOF to move, so its solve is a no-op that neither arm iterates
+        has_awake_work = False
+        if i_b < B:
+            has_awake_work = constraint_state.n_rows[i_b] > 0
+            if qd.static(rigid_config.use_hibernation):
+                has_awake_work = has_awake_work and rigid_info.n_awake_dofs[i_b] > 0
+
+        for i_chunk_ in range((N_ENVS_BLOCK * n_dofs * n_dofs + BLOCK_DIM - 1) // BLOCK_DIM):
+            i_flat = i_chunk_ * BLOCK_DIM + tid
+            i_b_ = i_flat // (n_dofs * n_dofs)
+            i_d = i_flat // n_dofs % n_dofs
+            j_d = i_flat % n_dofs
+            if j_d <= i_d and i_b_ < N_ENVS_BLOCK and i_b_start + i_b_ < B:
+                sh_H[i_b_ * SH_STRIDE + i_d * (i_d + 1) // 2 + j_d] = constraint_state.nt_H[i_b_start + i_b_, i_d, j_d]
+        qd.simt.block.sync()
+
+        # The envelope of the rows is left out: the entries of the block below it are exact zeros, which leave every
+        # sum of the factor unchanged
+        is_indefinite = False
+        for i_d in range(n_dofs):
+            i_sh_row_i = i_sh_start + i_d * (i_d + 1) // 2
+            diag = gs.qd_float(0.0)
+            if has_awake_work and not is_indefinite:
+                EPS = rigid_info.EPS[None]
+                hess_diag = sh_H[i_sh_row_i + i_d]
+                pivot_sq = hess_diag
+                for j_d in range(i_d):
+                    pivot_sq = pivot_sq - sh_H[i_sh_row_i + j_d] ** 2
+                if not (pivot_sq > EPS * qd.max(hess_diag, EPS)):
+                    is_indefinite = True
+                else:
+                    diag = qd.sqrt(pivot_sq)
+                    pivot_inv = 1.0 / diag
+                    for j_chunk_ in range((n_dofs - i_d - 1 + N_LANES - 1) // N_LANES):
+                        j_d = i_d + 1 + j_chunk_ * N_LANES + i_lane
+                        if j_d < n_dofs:
+                            i_sh_row_j = i_sh_start + j_d * (j_d + 1) // 2
+                            dot = gs.qd_float(0.0)
+                            for k_d in range(i_d):
+                                dot = dot + sh_H[i_sh_row_j + k_d] * sh_H[i_sh_row_i + k_d]
+                            sh_H[i_sh_row_j + i_d] = (sh_H[i_sh_row_j + i_d] - dot) * pivot_inv
+            # Both lanes of the env read the pivot of the column before the barrier, which publishes the column
+            qd.simt.block.sync()
+            if i_lane == 0 and diag > 0.0:
+                sh_H[i_sh_row_i + i_d] = diag
+        qd.simt.block.sync()
+
+        for i_chunk_ in range((N_ENVS_BLOCK * n_dofs * n_dofs + BLOCK_DIM - 1) // BLOCK_DIM):
+            i_flat = i_chunk_ * BLOCK_DIM + tid
+            i_b_ = i_flat // (n_dofs * n_dofs)
+            i_d = i_flat // n_dofs % n_dofs
+            j_d = i_flat % n_dofs
+            if j_d <= i_d and i_b_ < N_ENVS_BLOCK and i_b_start + i_b_ < B:
+                constraint_state.nt_H[i_b_start + i_b_, i_d, j_d] = sh_H[i_b_ * SH_STRIDE + i_d * (i_d + 1) // 2 + j_d]
+
+        if i_lane == 0 and has_awake_work and not is_indefinite:
+            if constraint_state.island.is_improved[0, i_b]:
+                for i_d in range(n_dofs):
+                    grad = (
+                        constraint_state.Ma[i_d, i_b]
+                        - dyn_state.dofs.qf_smooth[i_d, i_b]
+                        - constraint_state.qfrc_constraint[i_d, i_b]
+                    )
+                    constraint_state.grad[i_d, i_b] = grad
+                    x_i = grad
+                    for j_d in range(i_d):
+                        x_i = x_i - sh_H[i_sh_start + i_d * (i_d + 1) // 2 + j_d] * sh_H[i_sh_x_start + j_d]
+                    sh_H[i_sh_x_start + i_d] = x_i / sh_H[i_sh_start + i_d * (i_d + 1) // 2 + i_d]
+                for i_d_rev_ in range(n_dofs):
+                    i_d = n_dofs - 1 - i_d_rev_
+                    x_i = sh_H[i_sh_x_start + i_d]
+                    for j_d in range(i_d + 1, n_dofs):
+                        x_i = x_i - sh_H[i_sh_start + j_d * (j_d + 1) // 2 + i_d] * sh_H[i_sh_x_start + j_d]
+                    sh_H[i_sh_x_start + i_d] = x_i / sh_H[i_sh_start + i_d * (i_d + 1) // 2 + i_d]
+                    constraint_state.Mgrad[i_d, i_b] = sh_H[i_sh_x_start + i_d]
+            for i_d in range(n_dofs):
+                constraint_state.search[i_d, i_b] = -constraint_state.Mgrad[i_d, i_b]
+        # The retries of a broken-down factor reassemble its block in nt_H, after every store of the staging
+        qd.simt.block.mem_fence()
+        qd.simt.block.sync()
+        if i_lane == 0 and i_b < B:
+            if has_awake_work:
+                if is_indefinite:
+                    func_hessian_and_cholesky_factor_direct_per_island(
+                        i_b, 0, island_state, constraint_state, rigid_info, rigid_config, start_shifted=True
+                    )
+                    func_update_gradient_per_env(
+                        i_b, dyn_state, island_state, constraint_state, rigid_info, rigid_config
+                    )
+                    for i_d in range(n_dofs):
+                        constraint_state.search[i_d, i_b] = -constraint_state.Mgrad[i_d, i_b]
+                else:
+                    constraint_state.island.is_factor_shifted[0, i_b] = False
+                constraint_state.is_improved[i_b] = linesearch.func_exit_islands_serial_per_env(
+                    i_b, island_state, constraint_state, rigid_info, rigid_config, certify=True
+                )
+            else:
+                constraint_state.is_improved[i_b] = False
+
+
+@qd.func
 def func_solve_init_pre(
     dyn_state: DynState,
     island_state: IslandState,
@@ -5791,7 +5998,10 @@ def func_solve_init_pre(
         # consuming it, so the graph starts from the assembled Hessian and maintains it from its first iteration on
         # (see _kernel_solve_graph), the coupled elliptic-cone block bracketed around the factor as the graph does. The
         # monolith keeps the cone in the L it persists, so the removal runs for the graph's seed alone.
-        func_island_hessian_assemble_all(island_state, constraint_state, rigid_info, rigid_config)
+        if qd.static(rigid_config.enable_env_minor_island_seed):
+            _func_island_hessian_assemble_env_minor(constraint_state, rigid_info)
+        else:
+            func_island_hessian_assemble_all(island_state, constraint_state, rigid_info, rigid_config)
         func_wrap_cone_hessian(constraint_state, rigid_config, is_removal=False, is_enabled=True)
         if qd.static(not rigid_config.has_scalar_seed_factor):
             func_update_gradient_no_solve(dyn_state, island_state, constraint_state, rigid_config)
@@ -5891,7 +6101,9 @@ def func_solve_init_post(
                         i_b, island_state, constraint_state, rigid_info, rigid_config, certify=True
                     )
 
-    if qd.static(rigid_config.has_per_env_solve_seed):
+    if qd.static(rigid_config.enable_env_minor_island_seed):
+        _func_solve_seed_env_minor(dyn_state, island_state, constraint_state, rigid_info, rigid_config)
+    elif qd.static(rigid_config.has_per_env_solve_seed):
         # A fully-asleep env has no awake DOF to move, so its solve is a no-op that neither arm iterates.
         qd.loop_config(name="solve_seed", serialize=rigid_config.para_level < gs.PARA_LEVEL.ALL, block_dim=32)
         for i_b in range(B):
