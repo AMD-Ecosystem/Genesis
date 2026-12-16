@@ -598,6 +598,11 @@ class RigidConfig(Config):
     hibernation_min_steps: int = 10
     # Whether the initialization of the solve runs over (row, env) pairs, for envs too few to fill the GPU
     enable_parallel_init: bool = False
+    # Whether the Jaref initialization and constraint update of the solve init run in one env-minor pass, several lanes
+    # per env (see _func_initialize_Jaref_update_constraint_env_minor). See its resolution in the rigid solver.
+    enable_env_minor_solve_init: bool = False
+    # Lanes per env of the env-minor solve init, 2, 4 or 8
+    solve_init_n_lanes: int = 8
     # Whether the walks of the kinematic trees and roots sweep them level by level (see func_sweep_links_by_level)
     enable_level_sweep: bool = False
     # Lanes of the level sweep per env, a power of two dividing its blocks of 32 lanes. Four envs per block balance the

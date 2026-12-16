@@ -5634,6 +5634,88 @@ def _func_initialize_Jaref_parallel(
 
 
 @qd.func
+def _func_initialize_Jaref_update_constraint_env_minor(
+    qacc: qd.template(),
+    Ma: qd.template(),
+    cost: qd.template(),
+    dyn_state: DynState,
+    island_state: IslandState,
+    constraint_state: ConstraintState,
+    rigid_config: qd.template(),
+):
+    """Run func_initialize_Jaref then func_update_constraint in one pass, several lanes per env.
+
+    The rows, the dofs and the cost take the operations of the one-thread-per-env passes in the same order, so the
+    results match them to the rounding of the J^T f sums, which the compiler may reassociate differently in each kernel.
+    """
+    B = constraint_state.jac.shape[2]
+    # The 64 lanes of a wave serve 64 consecutive envs, whose entries of a row are consecutive words of the env-last
+    # constraint arrays, and the waves of a block share the rows and the dofs of these envs
+    N_ENVS_WAVE = qd.static(64)
+    N_LANES = qd.static(rigid_config.solve_init_n_lanes)
+    BLOCK_DIM = qd.static(N_ENVS_WAVE * N_LANES)
+    qd.loop_config(name="init_jaref_update_constraint", block_dim=BLOCK_DIM)
+    for i_blk, tid in qd.ndrange((B + N_ENVS_WAVE - 1) // N_ENVS_WAVE, BLOCK_DIM):
+        i_b = i_blk * N_ENVS_WAVE + tid % N_ENVS_WAVE
+        i_lane = tid // N_ENVS_WAVE
+        n_dofs = constraint_state.qfrc_constraint.shape[0]
+        n_rows = 0
+        if i_b < B:
+            n_rows = constraint_state.n_rows[i_b]
+        # Jaref, then the active flag and the force of every row of the lane. A pyramidal row writes its own entries
+        # alone (see _func_update_efc_force_per_row).
+        for i_chunk_ in range((n_rows + N_LANES - 1) // N_LANES):
+            i_row = i_chunk_ * N_LANES + i_lane
+            if i_row < n_rows:
+                _func_initialize_Jaref_per_row(i_row, i_b, qacc, constraint_state)
+                _func_update_efc_force_per_row(i_row, i_b, constraint_state, rigid_config)
+        qd.simt.block.sync()
+        # qfrc_constraint = J^T @ efc_force, gathered dof by dof where the env holds one island (see
+        # func_update_constraint_per_env)
+        if i_b < B:
+            if qd.static(rigid_config.is_single_island):
+                for i_chunk_ in range((n_dofs + N_LANES - 1) // N_LANES):
+                    i_d = i_chunk_ * N_LANES + i_lane
+                    if i_d < n_dofs:
+                        qfrc_constraint = gs.qd_float(0.0)
+                        for i_row in range(n_rows):
+                            qfrc_constraint = (
+                                qfrc_constraint
+                                + constraint_state.jac[i_row, i_d, i_b] * constraint_state.efc_force[i_row, i_b]
+                            )
+                        constraint_state.qfrc_constraint[i_d, i_b] = qfrc_constraint
+            else:
+                if i_lane == 0:
+                    func_qfrc_scatter_sparse_per_env(i_b, island_state, constraint_state, walk_islands=False)
+        qd.simt.block.sync()
+        # The cost, in the order of func_update_constraint_per_env: the extra cost of the frictionloss rows (zero on
+        # every other pyramidal row), the dofs, then the rows
+        if i_b < B and i_lane == 0:
+            cost_sum = gs.qd_float(0.0)
+            ne = constraint_state.n_rows_equality[i_b]
+            nef = ne + constraint_state.n_rows_frictionloss[i_b]
+            for i_row in range(ne, nef):
+                floss = constraint_state.efc_frictionloss[i_row, i_b]
+                bound = constraint_state.diag[i_row, i_b] * floss
+                is_neg = constraint_state.Jaref[i_row, i_b] <= -bound
+                is_pos = constraint_state.Jaref[i_row, i_b] >= bound
+                cost_row = is_neg * floss * (-0.5 * bound - constraint_state.Jaref[i_row, i_b])
+                cost_row = cost_row + is_pos * floss * (-0.5 * bound + constraint_state.Jaref[i_row, i_b])
+                cost_sum = cost_sum + cost_row
+            for i_d in range(n_dofs):
+                cost_sum = cost_sum + 0.5 * (Ma[i_d, i_b] - dyn_state.dofs.qf_smooth[i_d, i_b]) * (
+                    qacc[i_d, i_b] - dyn_state.dofs.acc_smooth[i_d, i_b]
+                )
+            for i_row in range(n_rows):
+                cost_sum = cost_sum + 0.5 * (
+                    constraint_state.Jaref[i_row, i_b] ** 2
+                    * constraint_state.efc_D[i_row, i_b]
+                    * constraint_state.is_active[i_row, i_b]
+                )
+            cost[i_b] = cost_sum
+
+
+@qd.func
 def func_initialize_Ma(Ma: qd.Tensor, qacc: qd.Tensor, rigid_info: RigidInfo, rigid_config: qd.template()):
     # Flipped mass_mat layout=(2,1,0): physical (B, n_dofs, n_dofs) with i_d stride-1. Make i_d the innermost
     # ndrange axis so adjacent lanes vary i_d -> coalesced reads of mass_mat[i_d, j_d, i_b]. qacc[j_d, i_b] is
@@ -5770,16 +5852,27 @@ def func_solve_init_pre(
         func_initialize_Ma(constraint_state.Ma, constraint_state.qacc, rigid_info, rigid_config)
 
     # Initialize solver accordingly
-    func_initialize_Jaref(constraint_state.qacc, constraint_state, rigid_config)
-    func_update_constraint(
-        constraint_state.qacc,
-        constraint_state.Ma,
-        constraint_state.cost,
-        dyn_state,
-        island_state,
-        constraint_state,
-        rigid_config,
-    )
+    if qd.static(rigid_config.enable_env_minor_solve_init):
+        _func_initialize_Jaref_update_constraint_env_minor(
+            constraint_state.qacc,
+            constraint_state.Ma,
+            constraint_state.cost,
+            dyn_state,
+            island_state,
+            constraint_state,
+            rigid_config,
+        )
+    else:
+        func_initialize_Jaref(constraint_state.qacc, constraint_state, rigid_config)
+        func_update_constraint(
+            constraint_state.qacc,
+            constraint_state.Ma,
+            constraint_state.cost,
+            dyn_state,
+            island_state,
+            constraint_state,
+            rigid_config,
+        )
 
     constraint_state.n_solver_iters[()] = 0
     # The decomposed graph iterates while its counter is positive (see _kernel_solve_graph in solver_breakdown.py)

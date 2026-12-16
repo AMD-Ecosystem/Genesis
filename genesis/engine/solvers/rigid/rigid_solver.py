@@ -800,6 +800,24 @@ class RigidSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
         enable_constraint_env_first = (
             gs.backend == gs.cpu or enable_cooperative_constraint_kernels or self.sim.para_level < gs.PARA_LEVEL.ALL
         )
+        # Parallelize init over (rows, envs) when envs alone don't saturate the GPU.
+        enable_parallel_init = gs.backend != gs.cpu and (is_generic or self.n_envs <= get_gpu_core_count())
+        # Past that bound on AMDGPU, the one thread per env of the Jaref initialization and constraint update of the solve
+        # init walks long dependent loops with a single wave per SIMD to hide their latency. The env-minor pass splits each
+        # env over several lanes, halved while the lanes of all envs exceed 8 waves per SIMD (32 per compute unit of 64
+        # cores). It covers the dense pyramidal rows, which update one by one.
+        enable_env_minor_solve_init = (
+            gs.backend == gs.amdgpu
+            and not enable_parallel_init
+            and not enable_constraint_env_first
+            and not sparse_solve
+            and not self.sim.options.requires_grad
+            and self._options.friction_cone != gs.friction_cone.elliptic
+        )
+        solve_init_n_lanes = 8
+        if enable_env_minor_solve_init:
+            while solve_init_n_lanes > 2 and self.n_envs * solve_init_n_lanes > 32 * get_gpu_core_count():
+                solve_init_n_lanes //= 2
 
         # The level sweep (see func_sweep_links_by_level) syncs the lanes of a block, which the CPU does not offer, and
         # which a reversed launch replaces by the serial walk (see reversed_with). The serial walks run one thread per
@@ -845,8 +863,9 @@ class RigidSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
             integrator=self._integrator,
             solver_type=self._options.constraint_solver,
             broadphase_traversal=self._resolve_broadphase_traversal(),
-            # Parallelize init over (rows, envs) when envs alone don't saturate the GPU.
-            enable_parallel_init=(gs.backend != gs.cpu and (is_generic or self.n_envs <= get_gpu_core_count())),
+            enable_parallel_init=enable_parallel_init,
+            enable_env_minor_solve_init=enable_env_minor_solve_init,
+            solve_init_n_lanes=solve_init_n_lanes,
             enable_level_sweep=enable_level_sweep,
             enable_tiled_island_seed=enable_tiled_island_seed,
             enable_cooperative_constraint_kernels=enable_cooperative_constraint_kernels,
