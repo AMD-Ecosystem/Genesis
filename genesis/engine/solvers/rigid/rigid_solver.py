@@ -946,9 +946,22 @@ class RigidSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
                     enable_tiled_cholesky_mass_matrix and not is_mass_matrix_in_shared and not self._requires_grad
                 )
 
-                # The shared-memory mass factor solves the smooth acceleration while it still holds the factor. A
-                # differentiable scene keeps the separate solve, which kernel_manual_compute_qacc_bw reverses.
-                enable_fused_smooth_acc_solve = (
+                # On AMDGPU, the one-thread mass factor reads and writes every entry of a mass block many times through
+                # global memory, a chain of dependent accesses that bounds its speed. A small block is loaded once into
+                # an array local to the thread instead. Its rows snap to a multiple of 8, so that scenes share a few
+                # array sizes, up to 24 rows, beyond which the local array of every thread grows past its benefit.
+                max_dofs_per_local_block = min((size for size in (8, 16, 24) if size >= max_block_dofs), default=0)
+                enable_local_mass_factor = (
+                    gs.backend == gs.amdgpu
+                    and not enable_tiled_cholesky_mass_matrix
+                    and max_dofs_per_local_block > 0
+                    and not self._requires_grad
+                )
+
+                # The shared-memory and thread-local mass factors solve the smooth acceleration while they still hold
+                # the factor. A differentiable scene keeps the separate solve, which kernel_manual_compute_qacc_bw
+                # reverses.
+                enable_fused_smooth_acc_solve = enable_local_mass_factor or (
                     enable_tiled_cholesky_mass_matrix and is_mass_matrix_in_shared and not self._requires_grad
                 )
 
@@ -970,6 +983,8 @@ class RigidSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
                     is_mass_matrix_in_shared=is_mass_matrix_in_shared,
                     enable_register_tiled_mass=enable_register_tiled_mass,
                     enable_fused_smooth_acc_solve=enable_fused_smooth_acc_solve,
+                    enable_local_mass_factor=enable_local_mass_factor,
+                    max_dofs_per_local_block=max_dofs_per_local_block if enable_local_mass_factor else 0,
                     cholesky_tile_size=cholesky_tile_size,
                     max_dofs_per_block=max_dofs_per_block,
                     island_tile_cap_first=island_tile_cap_first,
