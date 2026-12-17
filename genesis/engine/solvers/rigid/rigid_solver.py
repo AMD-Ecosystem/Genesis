@@ -848,6 +848,7 @@ class RigidSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
             # Parallelize init over (rows, envs) when envs alone don't saturate the GPU.
             enable_parallel_init=(gs.backend != gs.cpu and (is_generic or self.n_envs <= get_gpu_core_count())),
             enable_level_sweep=enable_level_sweep,
+            level_sweep_block_dim=64 if gs.backend == gs.amdgpu else 32,
             enable_tiled_island_seed=enable_tiled_island_seed,
             enable_cooperative_constraint_kernels=enable_cooperative_constraint_kernels,
             enable_cooperative_noslip=enable_cooperative_noslip,
