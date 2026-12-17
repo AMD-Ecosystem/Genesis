@@ -1263,3 +1263,74 @@ def test_host_forward_kinematics(
     links_pos, links_quat, *_ = compute_forward_kinematics(solver.entities, n_envs=2)
     assert_allclose(links_pos, solver.get_links_pos(), tol=tol)
     assert_allclose(links_quat, solver.get_links_quat(), tol=tol)
+
+
+@pytest.mark.required
+# The benchmarks run in performance mode, which is where the block size of the sweep matters
+@pytest.mark.performance_mode(True)
+@pytest.mark.parametrize("backend", [gs.gpu])
+def test_amdgpu_level_sweep_wave64_block(show_viewer, tol):
+    """The level sweep of the kinematic trees and roots with 64-thread blocks on AMDGPU (8 envs of 8 lanes per wave64).
+
+    20 envs span two full blocks of 8 envs and a partial one. The envs start from distinct configurations and
+    velocities, then from the same ones permuted across the batch: the result of an env must not depend on its slot.
+    The link poses the sweep leaves after the steps are compared with the host forward kinematics.
+    """
+    if gs.backend != gs.amdgpu:
+        pytest.skip("AMDGPU-only path.")
+
+    scene = gs.Scene(
+        show_viewer=show_viewer,
+    )
+    # No ground, and joints away from their limits: the robot falls freely without any constraint, so the steps
+    # exercise the sweeps and leave the constraint solver, whose arms are timed against each other, nothing to solve
+    robot = scene.add_entity(
+        gs.morphs.URDF(
+            file="urdf/go2/urdf/go2.urdf",
+            pos=(0.0, 0.0, 1.0),
+        ),
+    )
+    n_envs = 20
+    scene.build(n_envs=n_envs)
+    # Guard against the test silently ceasing to exercise the level sweep, or its blocks of a whole wave64
+    rigid_config = scene.rigid_solver.rigid_config
+    assert rigid_config.enable_level_sweep
+    assert rigid_config.level_sweep_block_dim == 64
+    assert n_envs % (rigid_config.level_sweep_block_dim // rigid_config.level_sweep_n_lanes) != 0
+
+    rng = np.random.default_rng(0)
+    qpos = tensor_to_array(robot.get_qpos())
+    qpos[:, :3] += rng.uniform(-0.2, 0.2, size=(n_envs, 3))
+    quat = rng.normal(size=(n_envs, 4))
+    qpos[:, 3:7] = quat / np.linalg.norm(quat, axis=1, keepdims=True)
+    dofs_lower, dofs_upper = robot.get_dofs_limit(dofs_idx_local=np.arange(6, robot.n_dofs))
+    dofs_mid = 0.5 * (tensor_to_array(dofs_lower) + tensor_to_array(dofs_upper)).reshape((-1, robot.n_dofs - 6))[0]
+    qpos[:, 7:] = dofs_mid + rng.uniform(-0.1, 0.1, size=(n_envs, robot.n_qs - 7))
+    vel = rng.uniform(-0.5, 0.5, size=(n_envs, robot.n_dofs)).astype(qpos.dtype)
+    perm = rng.permutation(n_envs)
+    results = []
+    for order in (np.arange(n_envs), perm):
+        scene.reset()
+        robot.set_qpos(qpos[order])
+        robot.set_dofs_velocity(vel[order])
+        for _ in range(10):
+            scene.step()
+        results.append(
+            (
+                tensor_to_array(robot.get_qpos()),
+                tensor_to_array(robot.get_dofs_velocity()),
+                tensor_to_array(robot.get_links_pos()),
+                tensor_to_array(robot.get_links_quat()),
+                tensor_to_array(robot.get_links_vel()),
+            )
+        )
+    result, result_perm = results
+    for value, value_perm in zip(result, result_perm):
+        assert np.isfinite(value).all()
+        assert_equal(value_perm, value[perm])
+    # The robot moved, so the poses below are those of the sweeps of the steps
+    qpos_end, _, links_pos, links_quat, _ = result
+    assert (np.abs(qpos_end - qpos).max(axis=1) > 1e-3).all()
+    links_pos_host, links_quat_host, *_ = compute_forward_kinematics([robot], n_envs=n_envs, qpos=qpos_end)
+    assert_allclose(links_pos_host, links_pos, tol=tol)
+    assert_allclose(links_quat_host, links_quat, tol=tol)

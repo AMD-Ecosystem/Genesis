@@ -1029,11 +1029,12 @@ def func_sweep_links_by_level(
     is assembled (see func_is_mass_mat_assembled), each link adding its children (see links_child_start in
     rigid/data.py). update_cacc applies to the accelerations alone.
 
-    A block of 32 lanes holds 4 envs of one tree or root, 8 lanes per env. The lanes of an env split the links of a
-    level among them, and the block syncs before the next level, whose links read their parent, or their children,
-    from it (see trees_levels_links_idx in rigid/data.py for the level tables).
+    A block of 32 lanes holds 4 envs of one tree or root, 8 lanes per env, and a block of 64 lanes on AMDGPU holds 8
+    (see level_sweep_block_dim in rigid/data.py). The lanes of an env split the links of a level among them, and the
+    block syncs before the next level, whose links read their parent, or their children, from it (see
+    trees_levels_links_idx in rigid/data.py for the level tables).
     """
-    BLOCK_DIM = qd.static(32)
+    BLOCK_DIM = qd.static(rigid_config.level_sweep_block_dim)
     N_LANES = qd.static(rigid_config.level_sweep_n_lanes)
     N_ENVS_PER_BLOCK = qd.static(BLOCK_DIM // N_LANES)
     is_per_root = qd.static(sweep_pass not in (LINK_SWEEP_PASS.FORWARD_KINEMATICS, LINK_SWEEP_PASS.FORWARD_VELOCITY))

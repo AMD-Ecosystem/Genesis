@@ -600,9 +600,13 @@ class RigidConfig(Config):
     enable_parallel_init: bool = False
     # Whether the walks of the kinematic trees and roots sweep them level by level (see func_sweep_links_by_level)
     enable_level_sweep: bool = False
-    # Lanes of the level sweep per env, a power of two dividing its blocks of 32 lanes. Four envs per block balance the
-    # lanes a narrow level leaves idle against the links a wide level serializes.
+    # Lanes of the level sweep per env, a power of two dividing its blocks. Four envs per 32 lanes balance the lanes a
+    # narrow level leaves idle against the links a wide level serializes.
     level_sweep_n_lanes: int = 8
+    # Threads per block of the level sweep: 32, or 64 on AMDGPU (wave64), where a block of 32 leaves half of every wave
+    # masked off. A block of 64 holds twice the envs of the same group in one wave, each with the same lanes walking
+    # the same links, so no per-env arithmetic changes.
+    level_sweep_block_dim: int = 32
     broadphase_traversal: gs.broadphase_traversal = gs.broadphase_traversal.SAP
     enable_tiled_cholesky_mass_matrix: bool = False
     is_mass_matrix_in_shared: bool = False
