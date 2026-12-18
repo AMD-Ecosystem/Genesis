@@ -23,7 +23,7 @@ from genesis.grad.bridge import no_grad, replayed_by
 from genesis.utils.data import DataItem, eoa, iter_data
 from genesis.utils.misc import assign_indexed_tensor, broadcast_tensor, indices_to_mask, qd_to_numpy, qd_to_torch
 
-from . import backward as backward_constraint_solver, linesearch, noslip as constraint_noslip
+from . import backward as backward_constraint_solver, linesearch, monolith_amdgpu, noslip as constraint_noslip
 from .data import ConstraintState
 from .island import func_group_rows_by_island_per_env, island_tile_caps
 
@@ -5983,6 +5983,18 @@ def func_solve_iter_per_env(
                         func_factor_incremental_or_direct_per_island(
                             i_b, i_island, island_state, constraint_state, rigid_info, rigid_config
                         )
+            elif qd.static(monolith_amdgpu.mono_rank1_cap(rigid_config, constraint_state.nt_H) > 0):
+                # AMDGPU: the single-island branch of func_hessian_and_cholesky_factor_incremental_per_env, the flipped
+                # rows folded into the dense factor with the working vector in registers (see monolith_amdgpu). Every
+                # env holds one island here: the path is compiled for a scene of one dof-carrying tree alone (see
+                # mono_rank1_cap), which the island build makes the one island of the env.
+                N_DOFS = qd.static(monolith_amdgpu.mono_rank1_cap(rigid_config, constraint_state.nt_H))
+                if monolith_amdgpu.func_factor_incremental_dense_regs(
+                    i_b, constraint_state, rigid_info, rigid_config, N_DOFS
+                ):
+                    func_hessian_and_cholesky_factor_direct_per_island(
+                        i_b, 0, island_state, constraint_state, rigid_info, rigid_config
+                    )
             else:
                 func_hessian_and_cholesky_factor_incremental_per_env(
                     i_b, island_state, constraint_state, rigid_info, rigid_config
@@ -6096,7 +6108,14 @@ def _kernel_solve_monolith(
                 # Checked at the top so a solve certified converged on its seed runs zero iterations.
                 if not constraint_state.is_improved[i_b]:
                     break
-                func_solve_iter_per_env(i_b, dyn_state, island_state, constraint_state, rigid_info, rigid_config)
+                if qd.static(monolith_amdgpu.iter_rebase(rigid_config, constraint_state.nt_H)):
+                    # AMDGPU register passes: the env index, offset by a 0 loaded each iteration (see iter_rebase)
+                    i_b_iter = monolith_amdgpu.func_iter_env(i_b, constraint_state)
+                    func_solve_iter_per_env(
+                        i_b_iter, dyn_state, island_state, constraint_state, rigid_info, rigid_config
+                    )
+                else:
+                    func_solve_iter_per_env(i_b, dyn_state, island_state, constraint_state, rigid_info, rigid_config)
         else:
             constraint_state.is_improved[i_b] = False
 
