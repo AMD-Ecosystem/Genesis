@@ -601,7 +601,8 @@ class RigidConfig(Config):
     # Whether the walks of the kinematic trees and roots sweep them level by level (see func_sweep_links_by_level)
     enable_level_sweep: bool = False
     # Lanes of the level sweep per env, a power of two dividing its blocks. Four envs per 32 lanes balance the lanes a
-    # narrow level leaves idle against the links a wide level serializes.
+    # narrow level leaves idle against the links a wide level serializes. On AMDGPU a scene whose widest level holds
+    # fewer links takes the fewest lanes that hold it (see enable_level_sweep in rigid_solver.py).
     level_sweep_n_lanes: int = 8
     # Threads per block of the level sweep: 32, or 64 on AMDGPU (wave64), where a block of 32 leaves half of every wave
     # masked off. A block of 64 holds twice the envs of the same group in one wave, each with the same lanes walking

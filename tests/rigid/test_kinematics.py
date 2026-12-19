@@ -1270,11 +1270,12 @@ def test_host_forward_kinematics(
 @pytest.mark.performance_mode(True)
 @pytest.mark.parametrize("backend", [gs.gpu])
 def test_amdgpu_level_sweep_wave64_block(show_viewer, tol):
-    """The level sweep of the kinematic trees and roots with 64-thread blocks on AMDGPU (8 envs of 8 lanes per wave64).
+    """The level sweep of the kinematic trees and roots with 64-thread blocks on AMDGPU.
 
-    20 envs span two full blocks of 8 envs and a partial one. The envs start from distinct configurations and
-    velocities, then from the same ones permuted across the batch: the result of an env must not depend on its slot.
-    The link poses the sweep leaves after the steps are compared with the host forward kinematics.
+    The widest level of the robot holds its 4 legs, so an env takes 4 lanes and a wave64 holds 16 envs: 20 envs span
+    one full block and a partial one. The envs start from distinct configurations and velocities, then from the same
+    ones permuted across the batch: the result of an env must not depend on its slot. The link poses the sweep leaves
+    after the steps are compared with the host forward kinematics.
     """
     if gs.backend != gs.amdgpu:
         pytest.skip("AMDGPU-only path.")
@@ -1296,6 +1297,7 @@ def test_amdgpu_level_sweep_wave64_block(show_viewer, tol):
     rigid_config = scene.rigid_solver.rigid_config
     assert rigid_config.enable_level_sweep
     assert rigid_config.level_sweep_block_dim == 64
+    assert rigid_config.level_sweep_n_lanes == 4
     assert n_envs % (rigid_config.level_sweep_block_dim // rigid_config.level_sweep_n_lanes) != 0
 
     rng = np.random.default_rng(0)
@@ -1307,6 +1309,114 @@ def test_amdgpu_level_sweep_wave64_block(show_viewer, tol):
     dofs_mid = 0.5 * (tensor_to_array(dofs_lower) + tensor_to_array(dofs_upper)).reshape((-1, robot.n_dofs - 6))[0]
     qpos[:, 7:] = dofs_mid + rng.uniform(-0.1, 0.1, size=(n_envs, robot.n_qs - 7))
     vel = rng.uniform(-0.5, 0.5, size=(n_envs, robot.n_dofs)).astype(qpos.dtype)
+    perm = rng.permutation(n_envs)
+    results = []
+    for order in (np.arange(n_envs), perm):
+        scene.reset()
+        robot.set_qpos(qpos[order])
+        robot.set_dofs_velocity(vel[order])
+        for _ in range(10):
+            scene.step()
+        results.append(
+            (
+                tensor_to_array(robot.get_qpos()),
+                tensor_to_array(robot.get_dofs_velocity()),
+                tensor_to_array(robot.get_links_pos()),
+                tensor_to_array(robot.get_links_quat()),
+                tensor_to_array(robot.get_links_vel()),
+            )
+        )
+    result, result_perm = results
+    for value, value_perm in zip(result, result_perm):
+        assert np.isfinite(value).all()
+        assert_equal(value_perm, value[perm])
+    # The robot moved, so the poses below are those of the sweeps of the steps
+    qpos_end, _, links_pos, links_quat, _ = result
+    assert (np.abs(qpos_end - qpos).max(axis=1) > 1e-3).all()
+    links_pos_host, links_quat_host, *_ = compute_forward_kinematics([robot], n_envs=n_envs, qpos=qpos_end)
+    assert_allclose(links_pos_host, links_pos, tol=tol)
+    assert_allclose(links_quat_host, links_quat, tol=tol)
+
+
+@pytest.mark.required
+# The benchmarks run in performance mode, which is where the lanes of the sweep are chosen
+@pytest.mark.performance_mode(True)
+@pytest.mark.parametrize("backend", [gs.gpu])
+@pytest.mark.parametrize(
+    "robot_file, n_links_max, n_lanes",
+    [
+        # A serial arm: every level holds one link
+        ("xml/universal_robots_ur5e/ur5e.xml", 1, 1),
+        # A planar biped: the levels of its two legs hold two links
+        ("xml/walker.xml", 2, 2),
+        # A hand: the level of its fingers is wider than half the default lanes, which stay
+        ("urdf/shadow_hand/shadow_hand.urdf", 5, 8),
+    ],
+)
+def test_amdgpu_level_sweep_lanes_from_widest_level(robot_file, n_links_max, n_lanes, show_viewer, tol):
+    """The lanes per env of the level sweep on AMDGPU: the fewest holding the widest level, at most the default.
+
+    100 envs leave a partial block at either lane count. The envs start from distinct configurations and velocities,
+    then from the same ones permuted across the batch: the result of an env must not depend on its slot. The link poses
+    the sweep leaves after the steps are compared with the host forward kinematics.
+    """
+    if gs.backend != gs.amdgpu:
+        pytest.skip("AMDGPU-only path.")
+
+    # No gravity, no collision, and joints away from their limits: the robot coasts without any constraint, so the
+    # steps exercise the sweeps and leave the constraint solver, whose arms are timed against each other, nothing to
+    # solve
+    scene = gs.Scene(
+        sim_options=gs.options.SimOptions(
+            gravity=(0.0, 0.0, 0.0),
+        ),
+        rigid_options=gs.options.RigidOptions(
+            enable_collision=False,
+        ),
+        show_viewer=show_viewer,
+    )
+    if robot_file.endswith(".xml"):
+        morph = gs.morphs.MJCF(file=robot_file)
+    else:
+        morph = gs.morphs.URDF(file=robot_file, fixed=True)
+    robot = scene.add_entity(morph)
+    n_envs = 100
+    scene.build(n_envs=n_envs)
+    assert robot.n_qs == robot.n_dofs
+
+    # Guard against the test silently ceasing to exercise the level sweep, or the lane count it is meant for
+    solver = scene.rigid_solver
+    levels_n_links = []
+    for links_group_idx, links_level in (
+        (solver._links_tree_root_idx, solver._links_tree_level),
+        (solver._links_root_idx, solver._links_root_level),
+    ):
+        group_links = np.flatnonzero(links_level >= 0)
+        _, counts = np.unique(
+            links_group_idx[group_links] * solver.n_links + links_level[group_links], return_counts=True
+        )
+        levels_n_links.append(counts.max())
+    assert max(levels_n_links) == n_links_max
+    rigid_config = solver.rigid_config
+    assert rigid_config.enable_level_sweep
+    assert rigid_config.level_sweep_block_dim == 64
+    assert rigid_config.level_sweep_n_lanes == n_lanes
+    n_envs_per_block = rigid_config.level_sweep_block_dim // rigid_config.level_sweep_n_lanes
+    assert n_envs > n_envs_per_block and n_envs % n_envs_per_block != 0
+
+    rng = np.random.default_rng(0)
+    dofs_lower, dofs_upper = (
+        tensor_to_array(dofs_limit).reshape((-1, robot.n_dofs))[0] for dofs_limit in robot.get_dofs_limit()
+    )
+    # A joint without limits takes a unit range about zero, and a wide range is cut to it
+    dofs_lower = np.nan_to_num(dofs_lower, neginf=-0.5)
+    dofs_upper = np.nan_to_num(dofs_upper, posinf=0.5)
+    dofs_mid = 0.5 * (dofs_lower + dofs_upper)
+    dofs_range = np.minimum(dofs_upper - dofs_lower, 1.0)
+    qpos = dofs_mid + rng.uniform(-0.1, 0.1, size=(n_envs, robot.n_dofs)) * dofs_range
+    qpos = qpos.astype(tensor_to_array(robot.get_qpos()).dtype)
+    vel = rng.choice([-1.0, 1.0], size=qpos.shape) * rng.uniform(0.05, 0.1, size=qpos.shape) * dofs_range
+    vel = vel.astype(qpos.dtype)
     perm = rng.permutation(n_envs)
     results = []
     for order in (np.arange(n_envs), perm):
