@@ -808,8 +808,10 @@ class RigidSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
         # steps over all the levels and envs fit in the cores times the longest group. Past that bound it only adds
         # instructions to a busy GPU, whether the links are grouped by tree or by root.
         enable_level_sweep = gs.backend != gs.cpu
+        level_sweep_n_lanes = RigidConfig.level_sweep_n_lanes
         if enable_level_sweep and not is_generic:
             n_lanes = RigidConfig.level_sweep_n_lanes
+            n_links_max = 1
             for links_group_idx, links_level in (
                 (self._links_tree_root_idx, self._links_tree_level),
                 (self._links_root_idx, self._links_root_level),
@@ -822,6 +824,14 @@ class RigidSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
                     )
                     n_lane_steps = n_lanes * (-(-levels_n_links // n_lanes)).sum() * self.n_envs_
                     enable_level_sweep &= bool(n_lane_steps <= groups_n_links.max() * get_gpu_core_count())
+                    n_links_max = max(n_links_max, int(levels_n_links.max()))
+            # The lanes of an env past the links of the widest level never get a link, and only spread the envs over
+            # more blocks. On AMDGPU, whose blocks hold a whole wave64, a scene that sweeps takes the fewest lanes
+            # holding the widest level of every tree and root: they walk each of them in as many lane steps as the
+            # default count, which stays when a level is wider than it. Which scenes sweep is left as it is.
+            if enable_level_sweep and gs.backend == gs.amdgpu:
+                while level_sweep_n_lanes // 2 >= n_links_max:
+                    level_sweep_n_lanes //= 2
 
         rigid_config = dict(
             backend=gs.backend,
@@ -848,6 +858,7 @@ class RigidSolver(GravityMixin, TimeBasedMixin, KinematicSolver):
             # Parallelize init over (rows, envs) when envs alone don't saturate the GPU.
             enable_parallel_init=(gs.backend != gs.cpu and (is_generic or self.n_envs <= get_gpu_core_count())),
             enable_level_sweep=enable_level_sweep,
+            level_sweep_n_lanes=level_sweep_n_lanes,
             level_sweep_block_dim=64 if gs.backend == gs.amdgpu else 32,
             enable_tiled_island_seed=enable_tiled_island_seed,
             enable_cooperative_constraint_kernels=enable_cooperative_constraint_kernels,
